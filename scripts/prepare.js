@@ -1,0 +1,1126 @@
+// CleanShot Full Page - Page Preparation & Layout Optimizer (Content Script)
+
+(function () {
+  if (window.__CLEANSHOT_PREPARED__) {
+    console.log("[CleanShot] Re-initializing engine on page.");
+  }
+  window.__CLEANSHOT_PREPARED__ = true;
+
+  const state = {
+    scrollPosition: { x: window.scrollX, y: window.scrollY },
+    modifiedElements: [],
+    injectedStyles: null,
+    detectedElements: [],
+    originalPageState: new WeakMap(),
+    isPickerActive: false,
+    hoveredPickerEl: null
+  };
+
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function dispatchWheelEvent(deltaY) {
+    const wheelEvt = new WheelEvent("wheel", {
+      bubbles: true,
+      cancelable: true,
+      deltaY: deltaY,
+      deltaMode: 0,
+      clientX: window.innerWidth / 2,
+      clientY: window.innerHeight / 2
+    });
+    window.dispatchEvent(wheelEvt);
+    document.documentElement.dispatchEvent(wheelEvt);
+    document.body.dispatchEvent(wheelEvt);
+  }
+
+  // 1. Lazy-Load Scrolling Pass (Triggers LiteSpeed, Elementor, and all lazy images)
+  async function runLazyLoadPass(onProgress) {
+    const step = 400;
+    const delay = 180;
+    const maxPasses = 40;
+    let lastHeight = 0;
+    let consecutiveSameHeightCount = 0;
+    let pass = 0;
+
+    onProgress({ status: "start_scroll", message: "Starting lazy-load scroll pass..." });
+
+    try {
+      if (window.lazyLoadInstance && typeof window.lazyLoadInstance.loadAll === "function") {
+        window.lazyLoadInstance.loadAll();
+      }
+    } catch (e) {}
+
+    while (pass < maxPasses) {
+      pass++;
+      const currentDocHeight = Math.max(
+        document.body.scrollHeight,
+        document.documentElement.scrollHeight
+      );
+
+      onProgress({
+        status: "scrolling",
+        message: `Pass ${pass}/${maxPasses}: Scrolling to bottom (${currentDocHeight}px total)...`,
+        pass: pass,
+        docHeight: currentDocHeight
+      });
+
+      let currentY = 0;
+      while (currentY < currentDocHeight) {
+        currentY += step;
+        window.scrollTo({ top: currentY, behavior: "instant" });
+        dispatchWheelEvent(step);
+        await sleep(delay);
+      }
+
+      window.scrollTo({ top: document.body.scrollHeight, behavior: "instant" });
+      dispatchWheelEvent(step);
+
+      onProgress({
+        status: "bottom_wait",
+        message: `Reached bottom. Waiting 1.5s for dynamic content & footer...`
+      });
+      await sleep(1500);
+
+      const newDocHeight = Math.max(
+        document.body.scrollHeight,
+        document.documentElement.scrollHeight
+      );
+
+      if (newDocHeight === lastHeight) {
+        consecutiveSameHeightCount++;
+        if (consecutiveSameHeightCount >= 2) {
+          onProgress({
+            status: "scroll_stable",
+            message: `Page height stabilized at ${newDocHeight}px after ${pass} passes.`
+          });
+          break;
+        }
+      } else {
+        consecutiveSameHeightCount = 0;
+      }
+      lastHeight = newDocHeight;
+    }
+
+    onProgress({ status: "scroll_top", message: "Returning to top of page..." });
+    window.scrollTo({ top: 0, behavior: "instant" });
+    dispatchWheelEvent(-1000);
+
+    const hasVideo = !!document.querySelector("video, iframe[src*='youtube'], iframe[src*='vimeo']");
+    const topWaitTime = hasVideo ? 5000 : 3000;
+
+    onProgress({
+      status: "wait_top",
+      message: "Waiting for animations to settle...",
+      duration: topWaitTime
+    });
+
+    await sleep(topWaitTime);
+  }
+
+  // 2. Clean-up & Reveal Animations (Eliminates Blank Gaps, Flickering, and Freezes Headlines)
+  function runCleanUpPipeline(onProgress) {
+    onProgress({ status: "cleanup_start", message: "Freezing animated headlines & neutralizing sticky gaps..." });
+
+    // A. Disable Elementor's sticky scroll listener in JS to stop flickering
+    try {
+      if (window.jQuery) {
+        window.jQuery(window).off("scroll.elementorSticky resize.elementorSticky");
+        window.jQuery(".elementor-sticky").each(function () {
+          try {
+            if (window.jQuery(this).data("elementorSticky")) {
+              window.jQuery(this).elementorSticky("destroy");
+            }
+          } catch (e) {}
+        });
+      }
+    } catch (e) {
+      console.warn("Elementor sticky unbind warning:", e);
+    }
+
+    // B. Remove all Elementor sticky spacer divs to eliminate huge blank white holes
+    document.querySelectorAll(".elementor-sticky__spacer").forEach((spacer) => {
+      spacer.style.setProperty("display", "none", "important");
+      spacer.style.setProperty("height", "0px", "important");
+      spacer.style.setProperty("min-height", "0px", "important");
+      spacer.style.setProperty("margin", "0px", "important");
+      spacer.style.setProperty("padding", "0px", "important");
+    });
+
+    // C. Force LiteSpeed lazy images to load
+    document.querySelectorAll("[data-src], [data-lazy-src], [data-lazyloaded]").forEach((el) => {
+      if (el.dataset.src && el.tagName === "IMG") el.src = el.dataset.src;
+      if (el.dataset.lazySrc && el.tagName === "IMG") el.src = el.dataset.lazySrc;
+      if (el.dataset.src && el.tagName === "IFRAME") el.src = el.dataset.src;
+    });
+
+    // D. Freeze Rotating / Typing Headlines (Spec §4 step 5 & Spec §9)
+    // Replace Elementor Animated Headline with solid pure white text of the first word (e.g. "Freedom.")
+    const animatedHeadlineWidgets = document.querySelectorAll(
+      ".elementor-widget-animated-headline, .elementor-headline"
+    );
+
+    animatedHeadlineWidgets.forEach((widget) => {
+      let targetWord = "";
+
+      // Try reading first word from data-settings JSON
+      const settingsAttr = widget.getAttribute("data-settings");
+      if (settingsAttr) {
+        try {
+          const settings = JSON.parse(settingsAttr);
+          if (settings.rotating_text) {
+            const words = settings.rotating_text.split(/[\r\n]+/);
+            if (words.length > 0 && words[0].trim()) {
+              targetWord = words[0].trim();
+            }
+          }
+        } catch (e) {}
+      }
+
+      // Fallback: search for dynamic text in DOM
+      if (!targetWord) {
+        const firstText = widget.querySelector(".elementor-headline-dynamic-text, .elementor-headline-dynamic-wrapper b, .elementor-headline-dynamic-wrapper span");
+        if (firstText && firstText.textContent.trim()) {
+          targetWord = firstText.textContent.trim();
+        }
+      }
+
+      if (!targetWord) targetWord = "Freedom";
+
+      widget.style.setProperty("overflow", "visible", "important");
+      const headlineEl = widget.querySelector(".elementor-headline");
+      if (headlineEl) {
+        headlineEl.style.setProperty("overflow", "visible", "important");
+        headlineEl.style.setProperty("width", "auto", "important");
+      }
+
+      // Replace all dynamic wrappers inside with pure solid word
+      const wrappers = widget.querySelectorAll(".elementor-headline-dynamic-wrapper");
+      wrappers.forEach((wrapper) => {
+        // Find computed color from plain text sibling
+        let textColor = "#ffffff";
+        const plainText = widget.querySelector(".elementor-headline-plain-text");
+        if (plainText) {
+          const comp = window.getComputedStyle(plainText);
+          if (comp.color && comp.color !== "rgba(0, 0, 0, 0)") {
+            textColor = comp.color;
+          }
+        }
+
+        state.modifiedElements.push({ el: wrapper, originalHtml: wrapper.innerHTML, originalClass: wrapper.className });
+
+        wrapper.className = "elementor-headline-dynamic-wrapper cleanshot-frozen-headline";
+        wrapper.style.setProperty("display", "inline-block", "important");
+        wrapper.style.setProperty("width", "auto", "important");
+        wrapper.style.setProperty("max-width", "none", "important");
+        wrapper.style.setProperty("min-width", "auto", "important");
+        wrapper.style.setProperty("overflow", "visible", "important");
+        wrapper.style.setProperty("white-space", "nowrap", "important");
+        wrapper.style.setProperty("padding-right", "10px", "important");
+
+        wrapper.innerHTML = `<span class="cleanshot-solid-word" style="display: inline-block !important; width: auto !important; max-width: none !important; min-width: auto !important; overflow: visible !important; color: ${textColor} !important; -webkit-text-fill-color: ${textColor} !important; opacity: 1 !important; visibility: visible !important; transform: none !important; animation: none !important; font-weight: inherit !important; line-height: inherit !important; padding-right: 10px !important; text-shadow: inherit !important;">${targetWord}</span>`;
+      });
+    });
+
+    // Typed.js cursors
+    document.querySelectorAll(".typed-cursor").forEach((c) => {
+      c.style.display = "none";
+      state.modifiedElements.push({ el: c, prop: "display", val: "" });
+    });
+
+    // E. Injected CSS for layout stability
+    if (!state.injectedStyles) {
+      const styleEl = document.createElement("style");
+      styleEl.id = "cleanshot-injected-styles";
+      styleEl.textContent = `
+        /* Hide scrollbars */
+        ::-webkit-scrollbar { display: none !important; }
+        html { scrollbar-width: none !important; -ms-overflow-style: none !important; }
+        
+        /* Crop horizontal overflow */
+        html, body {
+          overflow-x: hidden !important;
+          max-width: 100% !important;
+        }
+
+        /* 1. Header is pinned to the absolute top of the page ONCE. Never sticks or repeats! */
+        header, 
+        #web-header, 
+        [data-elementor-type="header"], 
+        .elementor-location-header,
+        header.elementor-sticky--active,
+        #web-header.elementor-sticky--active,
+        .elementor-sticky--active[data-elementor-type="header"] {
+          position: absolute !important;
+          top: 0px !important;
+          left: 0px !important;
+          right: 0px !important;
+          transform: none !important;
+          z-index: 9999 !important;
+        }
+
+        /* 2. In-content sticky cards sit naturally without gaps */
+        [data-settings*='"sticky"']:not(header):not(#web-header):not([data-elementor-type="header"]),
+        .elementor-sticky:not(header):not(#web-header):not([data-elementor-type="header"]),
+        .elementor-sticky--active:not(header):not(#web-header):not([data-elementor-type="header"]),
+        .elementor-sticky--effects:not(header):not(#web-header):not([data-elementor-type="header"]) {
+          position: static !important;
+          top: auto !important;
+          transform: none !important;
+          margin-bottom: 20px !important;
+        }
+
+        /* Completely collapse Elementor sticky spacers so there are NO blank holes */
+        .elementor-sticky__spacer {
+          display: none !important;
+          height: 0px !important;
+          min-height: 0px !important;
+          margin: 0px !important;
+          padding: 0px !important;
+        }
+
+        /* 4. Automatically hide common floating contact bars and widget stacks */
+        #prc-sticky-icons,
+        [id*="sticky-icon"],
+        [class*="sticky-icon"],
+        [class*="floating-icon"],
+        .joinchat,
+        .wa__popup_chat_box,
+        .whatsapp-chat-button,
+        #chaty-widget-0,
+        [class*="chaty-widget"],
+        [class*="tawk-min-container"],
+        #tidio-chat,
+        .crisp-client,
+        .intercom-lightweight-app {
+          display: none !important;
+        }
+
+        /* 3. Solid Frozen Headline Styling (Spec §4 & §9) */
+        .elementor-headline,
+        .elementor-widget-animated-headline,
+        .cleanshot-frozen-headline,
+        .cleanshot-frozen-headline * {
+          display: inline-block !important;
+          width: auto !important;
+          max-width: none !important;
+          min-width: auto !important;
+          overflow: visible !important;
+          opacity: 1 !important;
+          visibility: visible !important;
+          animation: none !important;
+          transform: none !important;
+          transition: none !important;
+          clip-path: none !important;
+          -webkit-clip-path: none !important;
+        }
+
+        .cleanshot-solid-word {
+          display: inline-block !important;
+          width: auto !important;
+          max-width: none !important;
+          min-width: auto !important;
+          overflow: visible !important;
+          opacity: 1 !important;
+          visibility: visible !important;
+          font-weight: 700 !important;
+          letter-spacing: normal !important;
+          padding-right: 10px !important;
+        }
+
+        /* Force reveal for animations */
+        .cleanshot-forced-visible {
+          opacity: 1 !important;
+          visibility: visible !important;
+          transform: none !important;
+          transition: none !important;
+        }
+
+        /* Highlight classes */
+        .cleanshot-highlight-active {
+          outline: 4px solid #2563eb !important;
+          outline-offset: 3px !important;
+          box-shadow: 0 0 0 6px rgba(37, 99, 235, 0.4), 0 0 30px rgba(37, 99, 235, 0.8) !important;
+          z-index: 2147483640 !important;
+          animation: cleanshot-pulse 1.2s infinite ease-in-out !important;
+        }
+
+        @keyframes cleanshot-pulse {
+          0% { box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.4), 0 0 20px rgba(37, 99, 235, 0.6); }
+          50% { box-shadow: 0 0 0 8px rgba(37, 99, 235, 0.7), 0 0 35px rgba(37, 99, 235, 0.95); }
+          100% { box-shadow: 0 0 0 4px rgba(37, 99, 235, 0.4), 0 0 20px rgba(37, 99, 235, 0.6); }
+        }
+
+        #cleanshot-spotlight-badge {
+          position: fixed !important;
+          z-index: 2147483647 !important;
+          background: #1e293b !important;
+          color: #ffffff !important;
+          font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif !important;
+          font-size: 13px !important;
+          font-weight: 600 !important;
+          padding: 8px 14px !important;
+          border-radius: 8px !important;
+          box-shadow: 0 10px 25px -5px rgba(0, 0, 0, 0.6), 0 0 0 2px #3b82f6 !important;
+          pointer-events: none !important;
+          display: flex !important;
+          align-items: center !important;
+          gap: 8px !important;
+          white-space: nowrap !important;
+          transition: opacity 0.2s ease, transform 0.2s ease !important;
+        }
+
+        .cleanshot-picker-hover {
+          outline: 3px dashed #ef4444 !important;
+          outline-offset: 2px !important;
+          box-shadow: 0 0 15px rgba(239, 68, 68, 0.6) !important;
+          cursor: crosshair !important;
+        }
+      `;
+      document.head.appendChild(styleEl);
+      state.injectedStyles = styleEl;
+    }
+
+    // Force reveal on scroll elements
+    const elementorInvisible = document.querySelectorAll(".elementor-invisible");
+    elementorInvisible.forEach((el) => {
+      el.classList.remove("elementor-invisible");
+      el.classList.add("cleanshot-forced-visible");
+      state.modifiedElements.push({ el, removedClass: "elementor-invisible" });
+    });
+
+    const aosElements = document.querySelectorAll("[data-aos]");
+    aosElements.forEach((el) => {
+      el.classList.add("aos-animate", "cleanshot-forced-visible");
+      el.style.opacity = "1";
+      el.style.transform = "none";
+      state.modifiedElements.push({ el, addedClass: "aos-animate" });
+    });
+
+    const wowElements = document.querySelectorAll(".wow");
+    wowElements.forEach((el) => {
+      el.style.visibility = "visible";
+      el.style.animationName = "none";
+      el.classList.add("cleanshot-forced-visible");
+      state.modifiedElements.push({ el, prop: "visibility" });
+    });
+
+    const shopifyDawnTriggers = document.querySelectorAll(
+      ".scroll-trigger, .scroll-trigger--offscreen, .animate--fade-in, .animate--slide-in"
+    );
+    shopifyDawnTriggers.forEach((el) => {
+      el.classList.remove("scroll-trigger--offscreen");
+      el.classList.add("cleanshot-forced-visible");
+      state.modifiedElements.push({ el, removedClass: "scroll-trigger--offscreen" });
+    });
+
+    const inlineHidden = document.querySelectorAll("[style*='opacity: 0'], [style*='opacity:0']");
+    inlineHidden.forEach((el) => {
+      if (!el.closest("header") && !el.closest("nav") && !el.closest("#web-header")) {
+        el.style.opacity = "1";
+        el.style.transform = "none";
+        state.modifiedElements.push({ el, prop: "opacity" });
+      }
+    });
+
+    // Background Video Zoom
+    const videoIframes = document.querySelectorAll(
+      ".elementor-background-video-embed iframe, [class*='video-background'] iframe, [class*='bg-video'] iframe"
+    );
+    videoIframes.forEach((iframe) => {
+      const currentTransform = window.getComputedStyle(iframe).transform;
+      state.modifiedElements.push({ el: iframe, prop: "transform", val: iframe.style.transform });
+      if (currentTransform && currentTransform !== "none") {
+        iframe.style.transform = `${currentTransform} scale(1.45)`;
+      } else {
+        iframe.style.transform = "scale(1.45)";
+      }
+    });
+
+    onProgress({ status: "cleanup_done", message: "Headline frozen to solid word ('Freedom.'). Layout optimized." });
+  }
+
+  // 3. Fixed & Sticky Element Classifier
+  function rectSnapshot(rect) {
+    return {
+      top: rect.top,
+      left: rect.left,
+      width: rect.width,
+      height: rect.height,
+      right: rect.right,
+      bottom: rect.bottom
+    };
+  }
+
+  function inlineStyleSnapshot(el) {
+    const inlineStyles = [];
+    for (let i = 0; i < el.style.length; i++) {
+      const name = el.style[i];
+      inlineStyles.push({
+        name: name,
+        value: el.style.getPropertyValue(name),
+        priority: el.style.getPropertyPriority(name)
+      });
+    }
+    return inlineStyles;
+  }
+
+  function getInlineProperty(inlineStyles, name) {
+    return inlineStyles.find((prop) => prop.name === name) || { value: "", priority: "" };
+  }
+
+  function originalStylesSnapshot(el, inlineStyles) {
+    const position = getInlineProperty(inlineStyles, "position");
+    const top = getInlineProperty(inlineStyles, "top");
+    const display = getInlineProperty(inlineStyles, "display");
+    const zIndex = getInlineProperty(inlineStyles, "z-index");
+    const visibility = getInlineProperty(inlineStyles, "visibility");
+
+    return {
+      position: position.value,
+      positionPriority: position.priority,
+      top: top.value,
+      topPriority: top.priority,
+      display: display.value,
+      displayPriority: display.priority,
+      zIndex: zIndex.value,
+      zIndexPriority: zIndex.priority,
+      visibility: visibility.value,
+      visibilityPriority: visibility.priority,
+      inlineStyles: inlineStyles,
+      cssText: el.style.cssText
+    };
+  }
+
+  function captureElementSnapshot(el) {
+    const style = window.getComputedStyle(el);
+    const inlineStyles = inlineStyleSnapshot(el);
+
+    return {
+      position: style.position,
+      display: style.display,
+      visibility: style.visibility,
+      top: style.top,
+      zIndex: style.zIndex,
+      rect: rectSnapshot(el.getBoundingClientRect()),
+      originalStyles: originalStylesSnapshot(el, inlineStyles)
+    };
+  }
+
+  function captureOriginalPageState(elements, originalPageState) {
+    for (const el of elements) {
+      if (!el || !el.isConnected) continue;
+      if (el.tagName === "SCRIPT" || el.tagName === "STYLE") continue;
+      originalPageState.set(el, captureElementSnapshot(el));
+    }
+    return originalPageState;
+  }
+
+  function restoreInlineProperty(el, name, value, priority) {
+    if (value === undefined || value === null || value === "") {
+      el.style.removeProperty(name);
+    } else {
+      el.style.setProperty(name, value, priority || "");
+    }
+  }
+
+  function restoreOriginalStyles(el, originalStyles) {
+    if (!originalStyles) return;
+
+    restoreInlineProperty(el, "position", originalStyles.position, originalStyles.positionPriority);
+    restoreInlineProperty(el, "top", originalStyles.top, originalStyles.topPriority);
+    restoreInlineProperty(el, "display", originalStyles.display, originalStyles.displayPriority);
+    restoreInlineProperty(el, "visibility", originalStyles.visibility, originalStyles.visibilityPriority);
+    restoreInlineProperty(el, "z-index", originalStyles.zIndex, originalStyles.zIndexPriority);
+  }
+
+  function cssPropertyName(prop) {
+    if (prop.startsWith("--")) return prop;
+    return prop.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
+  }
+
+  function restoreModifiedProperty(item) {
+    const name = cssPropertyName(item.prop);
+    const original = state.originalPageState.get(item.el);
+    const originalProp = original && original.originalStyles.inlineStyles.find((prop) => prop.name === name);
+
+    if (originalProp) {
+      restoreInlineProperty(item.el, name, originalProp.value, originalProp.priority);
+    } else {
+      item.el.style[item.prop] = item.val || "";
+    }
+  }
+
+  function detectAndClassifyElements(onProgress, originalPageState, allElements) {
+    onProgress({ status: "detect_start", message: "Detecting fixed, sticky & floating elements..." });
+    state.detectedElements = [];
+
+    const originalState = originalPageState || state.originalPageState;
+    const elementsToScan = Array.isArray(allElements) ? allElements : Array.from(document.querySelectorAll("body *"));
+    const viewportWidth = window.innerWidth;
+    const viewportHeight = window.innerHeight;
+
+    let idCounter = 1;
+
+    elementsToScan.forEach((el) => {
+      if (!el || !el.isConnected) return;
+      if (el.id?.startsWith("cleanshot-") || el.tagName === "SCRIPT" || el.tagName === "STYLE") return;
+
+      // Ignore normal form controls (inputs, textareas, selects, labels, form wrappers)
+      const isFormControl =
+        ["INPUT", "TEXTAREA", "SELECT", "OPTION", "LABEL", "FORM"].includes(el.tagName) ||
+        el.closest("form, .metform-form, .elementor-form") !== null;
+
+      const snapshot = originalState.get(el) || captureElementSnapshot(el);
+      const position = snapshot.position;
+      const isFixed = position === "fixed";
+      const isSticky = position === "sticky";
+
+      // 1. MUST be genuinely fixed or sticky! Normal static/relative page layout can NEVER be a floating widget!
+      if (!isFixed && !isSticky) return;
+
+      // 2. Ignore normal form controls (inputs, textareas, selects, labels, form wrappers)
+      if (isFormControl) return;
+
+      // 3. Ignore elements that are already invisible/hidden on desktop
+      const rect = snapshot.rect;
+      if (snapshot.display === "none" || snapshot.visibility === "hidden" || (rect.width === 0 && rect.height === 0)) {
+        return;
+      }
+
+      // 4. MAIN PAGE WRAPPERS & LARGE SECTIONS CAN NEVER BE FLOATING WIDGETS!
+      // If width > 60% and height > 250px: ONLY Site Header or full-screen background can be fixed.
+      const isLargeContainer = rect.width > viewportWidth * 0.6 && rect.height > 250;
+      if (isLargeContainer) {
+        const isHeader = rect.top <= 15 && rect.height <= 250;
+        const isBg = parseInt(snapshot.zIndex, 10) <= 0;
+        if (!isHeader && !isBg) {
+          // Page content wrapper - DO NOT TOUCH!
+          return;
+        }
+      }
+
+      // 5. Avoid nested child elements if an ancestor container was already detected as fixed or sticky
+      const hasDetectedParent = state.detectedElements.some((parentItem) => parentItem.el && parentItem.el.contains(el));
+      if (hasDetectedParent) return;
+
+      const classAndId = `${el.className || ""} ${el.id || ""}`.toLowerCase();
+      const isSmallWidget = rect.width <= 260 && rect.height <= 320;
+      const hasContactLinks = isSmallWidget && el.querySelector("a[href*='wa.me'], a[href*='whatsapp'], a[href^='tel:'], a[href^='mailto:'], [class*='whatsapp'], [class*='call'], [class*='phone'], [class*='email']") !== null;
+
+      const isKnownFloatingWidget =
+        hasContactLinks ||
+        classAndId.includes("chat") ||
+        classAndId.includes("whatsapp") ||
+        classAndId.includes("tawk") ||
+        classAndId.includes("crisp") ||
+        classAndId.includes("intercom") ||
+        classAndId.includes("back-to-top") ||
+        classAndId.includes("scroll-to-top") ||
+        classAndId.includes("totop") ||
+        classAndId.includes("sticky-icon") ||
+        classAndId.includes("float-icon");
+
+      const isKnownPopup =
+        isFixed && (
+          classAndId.includes("modal") ||
+          classAndId.includes("popup") ||
+          classAndId.includes("cookie") ||
+          classAndId.includes("consent") ||
+          classAndId.includes("dialog")
+        );
+
+      const isPreloader = isFixed && classAndId.includes("loader");
+
+      const isSideEdgeStack =
+        isFixed &&
+        rect.width > 0 &&
+        rect.width <= 160 &&
+        (rect.right >= viewportWidth - 80 || rect.left <= 80);
+
+      const isBottomFloatingBtn =
+        isFixed &&
+        rect.width > 0 &&
+        rect.width <= 160 &&
+        rect.bottom >= viewportHeight - 120;
+
+      // Only evaluate elements that are genuinely fixed, sticky, edge-stacked or known floating wrappers
+      if (isFixed || isSticky || isSideEdgeStack || isBottomFloatingBtn || isKnownFloatingWidget || isKnownPopup || isPreloader) {
+        let defaultAction = "hide";
+        let label = "Floating Widget";
+        let type = "floating-button";
+
+        // Classification Rule 1: Site Header / Nav Bar
+        if (
+          (isFixed || isSticky) &&
+          rect.top <= 15 &&
+          rect.width > viewportWidth * 0.5 &&
+          rect.height > 20 &&
+          rect.height < 250 &&
+          (el.tagName === "HEADER" || el.tagName === "NAV" || classAndId.includes("header") || classAndId.includes("nav") || rect.top <= 0)
+        ) {
+          defaultAction = "pin-top";
+          label = "Site Header / Navigation Bar";
+          type = "header";
+        }
+        // Classification Rule 2: Floating Buttons / Side Stack (WhatsApp, call, chat, back-to-top)
+        else if (isKnownFloatingWidget || isSideEdgeStack || isBottomFloatingBtn) {
+          defaultAction = "hide";
+          type = "floating-button";
+          if (classAndId.includes("whatsapp") || el.querySelector("a[href*='whatsapp'], a[href*='wa.me'], [class*='whatsapp']")) {
+            label = "WhatsApp Floating Button";
+          } else if (hasContactLinks || classAndId.includes("sticky-icon")) {
+            label = "Floating Contact Bar (WhatsApp, Call, Mail)";
+          } else if (classAndId.includes("phone") || classAndId.includes("call") || el.querySelector("a[href^='tel:']")) {
+            label = "Click to Call / Phone Button";
+          } else if (classAndId.includes("chat") || classAndId.includes("chaty") || classAndId.includes("tawk") || classAndId.includes("crisp")) {
+            label = "Live Chat Widget (Chaty)";
+          } else if (classAndId.includes("totop") || classAndId.includes("to-top") || classAndId.includes("scroll-top") || classAndId.includes("scrollup")) {
+            label = "Back to Top Button";
+          } else if (isSideEdgeStack) {
+            label = "Side Contact / Action Bar";
+          } else {
+            label = "Floating Action Button";
+          }
+        }
+        // Classification Rule 3: Pop-ups / Modals / Cookie Bars / Preloaders
+        else if (isPreloader || isKnownPopup || (isFixed && rect.width >= viewportWidth * 0.8 && rect.height >= viewportHeight * 0.7)) {
+          defaultAction = "hide";
+          label = isPreloader ? "Page Preloader" : "Popup / Modal / Banner";
+          type = "popup";
+        }
+        // Classification Rule 4: Sticky Element inside content
+        else if (isSticky || (el.getAttribute("data-settings") && el.getAttribute("data-settings").includes('"sticky"'))) {
+          defaultAction = "make-static";
+          label = "Sticky Element";
+          type = "sticky-content";
+        }
+        // Classification Rule 5: Full-screen Fixed Background
+        else if (isFixed && rect.width >= viewportWidth * 0.95 && rect.height >= viewportHeight * 0.95 && parseInt(snapshot.zIndex, 10) <= 0) {
+          defaultAction = "leave";
+          label = "Fixed Background / Parallax";
+          type = "background";
+        }
+
+        const tag = el.tagName.toLowerCase();
+        let shortSelector = tag;
+        if (el.id) {
+          shortSelector += `#${el.id}`;
+        } else if (el.className && typeof el.className === "string") {
+          const firstClass = el.className.trim().split(/\s+/)[0];
+          if (firstClass) shortSelector += `.${firstClass}`;
+        }
+
+        // Extract a human-readable text snippet if available
+        let textSnippet = "";
+        const rawSnippet = el.innerText || el.getAttribute("aria-label") || el.title || el.placeholder || "";
+        const cleanSnippet = rawSnippet.replace(/\s+/g, " ").trim();
+        if (cleanSnippet) {
+          textSnippet = cleanSnippet.length > 35 ? cleanSnippet.slice(0, 32) + "..." : cleanSnippet;
+        }
+
+        // If the element has a generic label, enhance it with snippet
+        if (label === "Floating Action Button" && textSnippet) {
+          label = `Floating Button ("${textSnippet}")`;
+        } else if (label === "Fixed Element" && textSnippet) {
+          label = `Fixed Element ("${textSnippet}")`;
+        }
+
+        const elemId = `cleanshot-elem-${idCounter++}`;
+        el.setAttribute("data-cleanshot-id", elemId);
+
+        const item = {
+          id: elemId,
+          el: el,
+          selector: shortSelector,
+          label: label,
+          textSnippet: textSnippet,
+          type: type,
+          rect: { top: Math.round(rect.top), left: Math.round(rect.left), width: Math.round(rect.width), height: Math.round(rect.height) },
+          originalStyles: snapshot.originalStyles,
+          originalDisplay: snapshot.display,
+          originalVisibility: snapshot.visibility,
+          currentAction: defaultAction
+        };
+
+        state.detectedElements.push(item);
+      }
+    });
+
+    // Collect all detected elements before applying any detection actions.
+    state.detectedElements.forEach((item) => {
+      applyElementAction(item, item.currentAction);
+    });
+
+    onProgress({
+      status: "detect_done",
+      message: `Detected ${state.detectedElements.length} fixed/sticky elements. Rules applied.`,
+      count: state.detectedElements.length
+    });
+
+    return state.detectedElements.map((item) => ({
+      id: item.id,
+      selector: item.selector,
+      label: item.label,
+      textSnippet: item.textSnippet,
+      type: item.type,
+      currentAction: item.currentAction,
+      rect: item.rect
+    }));
+  }
+
+  function applyElementAction(item, action) {
+    item.currentAction = action;
+    const el = item.el;
+
+    restoreOriginalStyles(el, item.originalStyles);
+
+    if (action === "pin-top") {
+      el.style.setProperty("position", "absolute", "important");
+      el.style.setProperty("top", "0px", "important");
+      el.style.setProperty("display", "", "");
+    } else if (action === "make-static") {
+      el.style.setProperty("position", "static", "important");
+      el.style.setProperty("display", "", "");
+    } else if (action === "hide") {
+      el.style.setProperty("display", "none", "important");
+    } else if (action === "leave" && item.type === "floating-button") {
+      restoreOriginalStyles(el, item.originalStyles);
+      el.style.setProperty("display", item.originalDisplay || item.originalStyles.display, "important");
+      el.style.setProperty("visibility", item.originalVisibility || item.originalStyles.visibility || "visible", "important");
+    }
+  }
+
+  // 4. Element Picker Mode
+  function startPickerMode() {
+    if (state.isPickerActive) return;
+    state.isPickerActive = true;
+
+    const onMouseMove = (e) => {
+      if (!state.isPickerActive) return;
+      const target = document.elementFromPoint(e.clientX, e.clientY);
+      if (!target || target.id?.startsWith("cleanshot-")) return;
+
+      if (state.hoveredPickerEl && state.hoveredPickerEl !== target) {
+        state.hoveredPickerEl.classList.remove("cleanshot-picker-hover");
+      }
+      state.hoveredPickerEl = target;
+      target.classList.add("cleanshot-picker-hover");
+    };
+
+    const onClick = (e) => {
+      if (!state.isPickerActive) return;
+      e.preventDefault();
+      e.stopPropagation();
+
+      const target = state.hoveredPickerEl || e.target;
+      if (target) {
+        target.classList.remove("cleanshot-picker-hover");
+        target.style.setProperty("display", "none", "important");
+
+        const tag = target.tagName.toLowerCase();
+        let sel = tag;
+        if (target.id) sel += `#${target.id}`;
+        else if (target.className && typeof target.className === "string") {
+          const c = target.className.trim().split(/\s+/)[0];
+          if (c) sel += `.${c}`;
+        }
+
+        const pickedItem = {
+          id: `cleanshot-picked-${Date.now()}`,
+          selector: sel,
+          label: "User Picked Element",
+          type: "user-picked",
+          currentAction: "hide"
+        };
+
+        chrome.runtime.sendMessage({
+          action: "ELEMENT_PICKED_SUCCESS",
+          item: pickedItem
+        }, () => {
+          if (chrome.runtime.lastError) {}
+        });
+      }
+
+      stopPickerMode();
+    };
+
+    const onKeyDown = (e) => {
+      if (e.key === "Escape") {
+        stopPickerMode();
+        chrome.runtime.sendMessage({ action: "PICKER_CANCELLED" }, () => {
+          if (chrome.runtime.lastError) {}
+        });
+      }
+    };
+
+    state._pickerListeners = { onMouseMove, onClick, onKeyDown };
+    document.addEventListener("mousemove", onMouseMove, true);
+    document.addEventListener("click", onClick, true);
+    document.addEventListener("keydown", onKeyDown, true);
+  }
+
+  function stopPickerMode() {
+    state.isPickerActive = false;
+    if (state.hoveredPickerEl) {
+      state.hoveredPickerEl.classList.remove("cleanshot-picker-hover");
+      state.hoveredPickerEl = null;
+    }
+    if (state._pickerListeners) {
+      document.removeEventListener("mousemove", state._pickerListeners.onMouseMove, true);
+      document.removeEventListener("click", state._pickerListeners.onClick, true);
+      document.removeEventListener("keydown", state._pickerListeners.onKeyDown, true);
+      state._pickerListeners = null;
+    }
+  }
+
+  // 5. Restore Page
+  function restorePage() {
+    if (state.injectedStyles) {
+      state.injectedStyles.remove();
+      state.injectedStyles = null;
+    }
+
+    const badge = document.getElementById("cleanshot-spotlight-badge");
+    if (badge) badge.remove();
+
+    const detectedItems = state.detectedElements.slice();
+    state.detectedElements = [];
+
+    state.modifiedElements.forEach((item) => {
+      if (item.originalHtml !== undefined) item.el.innerHTML = item.originalHtml;
+      if (item.originalClass !== undefined) item.el.className = item.originalClass;
+      if (item.removedClass) item.el.classList.add(item.removedClass);
+      if (item.addedClass) item.el.classList.remove(item.addedClass);
+      if (item.prop) restoreModifiedProperty(item);
+      item.el.classList.remove("cleanshot-forced-visible", "cleanshot-highlight-active", "cleanshot-picker-hover");
+    });
+    state.modifiedElements = [];
+
+    detectedItems.forEach((item) => {
+      applyElementAction(item, "leave");
+      item.el.removeAttribute("data-cleanshot-id");
+    });
+
+    window.scrollTo({
+      left: state.scrollPosition.x,
+      top: state.scrollPosition.y,
+      behavior: "instant"
+    });
+
+    return { success: true };
+  }
+
+  // Global trigger callable directly via chrome.scripting.executeScript
+  // This avoids the unreliable chrome.tabs.sendMessage → content-script path
+  window.__CLEANSHOT_triggerPrepare = async function (width) {
+    const reportProgress = (payload) => {
+      chrome.runtime.sendMessage({ action: "PREPARE_PROGRESS", ...payload }, () => {
+        if (chrome.runtime.lastError) {}
+      });
+    };
+    try {
+      if (state.injectedStyles || state.modifiedElements.length || state.detectedElements.length) restorePage();
+      await runLazyLoadPass(reportProgress);
+      const pageElements = Array.from(document.querySelectorAll("body *"));
+      const originalPageState = captureOriginalPageState(pageElements, new WeakMap());
+      state.originalPageState = originalPageState;
+      runCleanUpPipeline(reportProgress);
+      const elementsSummary = detectAndClassifyElements(reportProgress, originalPageState, pageElements);
+      const dimensions = {
+        scrollWidth: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth),
+        scrollHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight),
+        viewportWidth: window.innerWidth,
+        viewportHeight: window.innerHeight
+      };
+      reportProgress({
+        status: "ready",
+        message: `Page preparation complete! Height: ${dimensions.scrollHeight}px.`,
+        dimensions: dimensions,
+        elements: elementsSummary
+      });
+    } catch (err) {
+      console.error("[CleanShot] Prepare error:", err);
+      reportProgress({ status: "error", message: `Preparation failed: ${err.message}` });
+    }
+  };
+
+  // Message Listener (kept for other actions: HIGHLIGHT, PICKER, RESTORE, UPDATE_ELEMENT_ACTION)
+  chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
+    if (request.action === "START_PREPARE_PAGE") {
+      (async () => {
+        try {
+          const reportProgress = (payload) => {
+            chrome.runtime.sendMessage({ action: "PREPARE_PROGRESS", ...payload }, () => {
+              if (chrome.runtime.lastError) {}
+            });
+          };
+
+          if (state.injectedStyles || state.modifiedElements.length || state.detectedElements.length) restorePage();
+          await runLazyLoadPass(reportProgress);
+          const pageElements = Array.from(document.querySelectorAll("body *"));
+          const originalPageState = captureOriginalPageState(pageElements, new WeakMap());
+          state.originalPageState = originalPageState;
+          runCleanUpPipeline(reportProgress);
+          const elementsSummary = detectAndClassifyElements(reportProgress, originalPageState, pageElements);
+
+          const dimensions = {
+            scrollWidth: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth),
+            scrollHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight),
+            viewportWidth: window.innerWidth,
+            viewportHeight: window.innerHeight
+          };
+
+          reportProgress({
+            status: "ready",
+            message: `Page preparation complete! Height: ${dimensions.scrollHeight}px.`,
+            dimensions: dimensions,
+            elements: elementsSummary
+          });
+
+          sendResponse({ success: true, dimensions, elements: elementsSummary });
+        } catch (err) {
+          console.error("[CleanShot] Prepare error:", err);
+          sendResponse({ success: false, error: err.message });
+        }
+      })();
+      return true;
+    }
+
+    if (request.action === "UPDATE_ELEMENT_ACTION") {
+      const item = state.detectedElements.find((e) => e.id === request.elemId);
+      if (item) {
+        applyElementAction(item, request.newAction);
+        sendResponse({ success: true });
+      } else {
+        sendResponse({ success: false, error: "Element not found" });
+      }
+      return true;
+    }
+
+    if (request.action === "HIGHLIGHT_ELEMENT") {
+      const item = state.detectedElements.find((e) => e.id === request.elemId);
+      let badge = document.getElementById("cleanshot-spotlight-badge");
+
+      if (item && item.el) {
+        if (request.highlight) {
+          // Find actual visible button or icon if floating widget
+          let targetEl = item.el;
+          if (item.type === "floating-button") {
+            const innerBtn = item.el.querySelector("a, button, [class*='button'], [class*='btn'], img, svg");
+            if (innerBtn) targetEl = innerBtn;
+          }
+
+          // If currently hidden, temporarily unhide it so it can be seen
+          if (item.currentAction === "hide" || item.el.style.display === "none") {
+            item._tempVisibleForHighlight = true;
+            item.el.style.setProperty("display", item.originalStyles.display || "block", "important");
+            item.el.style.setProperty("opacity", "0.95", "important");
+            item.el.style.setProperty("visibility", "visible", "important");
+            if (targetEl !== item.el) {
+              targetEl.style.setProperty("display", "", "important");
+              targetEl.style.setProperty("visibility", "visible", "important");
+              targetEl.style.setProperty("opacity", "1", "important");
+            }
+          }
+
+          targetEl.classList.add("cleanshot-highlight-active");
+          item.el.classList.add("cleanshot-highlight-active");
+
+          const rect = targetEl.getBoundingClientRect();
+          const inViewport = (
+            rect.top >= 0 &&
+            rect.left >= 0 &&
+            rect.bottom <= (window.innerHeight || 800) &&
+            rect.right <= (window.innerWidth || 1200) &&
+            rect.width > 0 &&
+            rect.height > 0
+          );
+
+          // DO NOT scroll if it is a floating button or already in viewport!
+          if (!inViewport && item.type !== "floating-button") {
+            targetEl.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
+          }
+
+          // Create or update spotlight badge
+          if (!badge) {
+            badge = document.createElement("div");
+            badge.id = "cleanshot-spotlight-badge";
+            document.body.appendChild(badge);
+          }
+
+          // Position badge using FIXED coordinates right above the target button
+          const updatedRect = targetEl.getBoundingClientRect();
+          let badgeTop = updatedRect.top - 52;
+          if (badgeTop < 10) badgeTop = updatedRect.bottom + 10;
+          let badgeLeft = updatedRect.left - 40;
+          badgeLeft = Math.max(10, Math.min(window.innerWidth - 300, badgeLeft));
+          badgeTop = Math.max(10, Math.min(window.innerHeight - 50, badgeTop));
+
+          let actionBadgeColor = "#22c55e"; // green for show/keep
+          if (item.currentAction === "hide") actionBadgeColor = "#ef4444"; // red for hide
+          else if (item.currentAction === "make-static") actionBadgeColor = "#f59e0b"; // yellow for static
+
+          badge.style.position = "fixed";
+          badge.style.top = `${badgeTop}px`;
+          badge.style.left = `${badgeLeft}px`;
+          badge.style.display = "flex";
+          badge.style.opacity = "1";
+          badge.innerHTML = `
+            <span style="font-size:16px;">🎯</span>
+            <div style="display:flex; flex-direction:column; gap:2px;">
+              <div style="font-size:12px; font-weight:700; color:#fff;">${item.label}</div>
+              <div style="font-size:10px; color:#94a3b8; font-family:monospace;">${item.selector} &bull; <span style="color:${actionBadgeColor}; font-weight:700;">${item.currentAction.toUpperCase()}</span></div>
+            </div>
+          `;
+
+          // Auto-remove badge and restore state after 3.5s so badge can NEVER get stuck!
+          if (state._badgeTimer) clearTimeout(state._badgeTimer);
+          state._badgeTimer = setTimeout(() => {
+            const b = document.getElementById("cleanshot-spotlight-badge");
+            if (b) b.remove();
+            document.querySelectorAll(".cleanshot-highlight-active").forEach((e) => e.classList.remove("cleanshot-highlight-active"));
+            if (item._tempVisibleForHighlight) {
+              applyElementAction(item, item.currentAction);
+              item._tempVisibleForHighlight = false;
+            }
+            state._badgeTimer = null;
+          }, 3500);
+        } else {
+          if (state._badgeTimer) {
+            clearTimeout(state._badgeTimer);
+            state._badgeTimer = null;
+          }
+          const b = document.getElementById("cleanshot-spotlight-badge");
+          if (b) b.remove();
+          document.querySelectorAll(".cleanshot-highlight-active").forEach((e) => e.classList.remove("cleanshot-highlight-active"));
+
+          if (item._tempVisibleForHighlight) {
+            applyElementAction(item, item.currentAction);
+            item._tempVisibleForHighlight = false;
+          }
+        }
+        sendResponse({ success: true });
+      }
+      return true;
+    }
+
+    if (request.action === "START_PICKER") {
+      startPickerMode();
+      sendResponse({ success: true });
+      return true;
+    }
+
+    if (request.action === "CANCEL_PICKER") {
+      stopPickerMode();
+      sendResponse({ success: true });
+      return true;
+    }
+
+    if (request.action === "RESTORE_PAGE") {
+      const res = restorePage();
+      sendResponse(res);
+      return true;
+    }
+  });
+
+  console.log("[CleanShot] Advanced Layout Optimizer with Solid Frozen Headline loaded.");
+})();

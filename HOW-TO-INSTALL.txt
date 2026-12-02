@@ -1,0 +1,48 @@
+========================================================================
+ CleanShot Full Page - Chrome Extension (v1.1.0)
+ Installation & User Guide for Sir / Clients
+========================================================================
+
+CleanShot Full Page is an agency-grade Chrome extension that captures 
+crystal-clear, tall full-page website screenshots for portfolio 
+"hover-to-scroll" cards (including 800 x 2560 px WordPress Card presets) 
+without duplicate sticky headers, floating chat icons, or broken lazy images.
+
+------------------------------------------------------------------------
+ HOW TO INSTALL IN CHROME (Takes 30 seconds)
+------------------------------------------------------------------------
+1. Extract this ZIP file on your computer (Right Click -> Extract All).
+2. Open Google Chrome.
+3. In the address bar, type: chrome://extensions and press Enter.
+4. In the top-right corner, turn ON the "Developer mode" toggle switch.
+5. In the top-left corner, click the "Load unpacked" button.
+6. Select the extracted folder ("gtextention").
+
+That's it! CleanShot is installed and ready. You will see its camera icon
+in your Chrome Extensions toolbar.
+
+------------------------------------------------------------------------
+ HOW TO TAKE PERFECT FULL-PAGE SCREENSHOTS
+------------------------------------------------------------------------
+1. Open any website you want to capture (e.g. your client's website).
+2. Click the CleanShot camera icon in the top toolbar. 
+   The Side Panel will open on the right.
+3. Choose your Capture Width:
+   - Desktop 1440 px (Recommended / Default)
+   - Full HD 1920 px
+   - Laptop 1366 px, Tablet 768 px, Mobile 390 px, or Custom.
+4. Click "Prepare Page":
+   - CleanShot smoothly scrolls to trigger all lazy-loaded images.
+   - Automatically un-hides reveal animations.
+   - Pinned headers are fixed to appear only once at the top.
+   - Floating chat widgets (WhatsApp, Phone, Email, Popups) are hidden.
+5. (Optional) Review the "Detected Elements" list or click "Pick Element"
+   to click and hide any extra banners or popups.
+6. Click "Capture Screenshot":
+   - CleanShot uses Chrome DevTools Protocol to capture the entire page.
+   - Automatically crops and scales to the 800 x 2560 px WordPress Hover
+     Card preset (or master full PNG).
+7. Click "Download Image".
+
+Your clean, sharp portfolio image is saved directly to your Downloads folder!
+========================================================================

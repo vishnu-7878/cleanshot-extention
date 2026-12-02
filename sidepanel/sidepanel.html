@@ -1,0 +1,181 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>CleanShot Full Page</title>
+  <link rel="stylesheet" href="sidepanel.css">
+</head>
+<body>
+  <div class="app-container">
+    <!-- Header -->
+    <header class="app-header">
+      <div class="brand">
+        <img src="../icons/icon48.png" class="logo-img" alt="CleanShot">
+        <div>
+          <h1 class="app-title">CleanShot</h1>
+          <p class="app-subtitle">Full Page Clean Capture</p>
+        </div>
+      </div>
+      <span class="badge badge-primary" id="extension-version">V...</span>
+    </header>
+
+    <!-- Active Tab & Domain Info -->
+    <section class="card site-card">
+      <div class="card-header">
+        <span class="card-label">Active Target</span>
+        <span id="tabStatusBadge" class="status-indicator status-online">Connected</span>
+      </div>
+      <div class="domain-info">
+        <span class="globe-icon">🌐</span>
+        <span id="activeDomain" class="domain-text">Detecting active page...</span>
+      </div>
+    </section>
+
+    <!-- Step 1: Capture Width Selector -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-num">1</span>
+        <span class="card-label">Capture Viewport Width</span>
+      </div>
+      <div class="width-preset-grid">
+        <button type="button" class="preset-btn active" data-width="1440">
+          <span class="preset-title">Desktop</span>
+          <span class="preset-val">1440 px</span>
+        </button>
+        <button type="button" class="preset-btn" data-width="1920">
+          <span class="preset-title">Full HD</span>
+          <span class="preset-val">1920 px</span>
+        </button>
+        <button type="button" class="preset-btn" data-width="1366">
+          <span class="preset-title">Laptop</span>
+          <span class="preset-val">1366 px</span>
+        </button>
+        <button type="button" class="preset-btn" data-width="768">
+          <span class="preset-title">Tablet</span>
+          <span class="preset-val">768 px</span>
+        </button>
+        <button type="button" class="preset-btn" data-width="390">
+          <span class="preset-title">Mobile</span>
+          <span class="preset-val">390 px</span>
+        </button>
+        <button type="button" class="preset-btn" id="customWidthBtn" data-width="custom">
+          <span class="preset-title">Custom</span>
+          <span class="preset-val" id="customDisplayVal">Custom</span>
+        </button>
+      </div>
+
+      <div id="customWidthWrapper" class="custom-width-row hidden">
+        <label for="customWidthInput">Custom Width (px):</label>
+        <input type="number" id="customWidthInput" min="320" max="3840" value="1200" placeholder="1200">
+      </div>
+    </section>
+
+    <!-- Step 2: Page Preparation -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-num">2</span>
+        <span class="card-label">Page Preparation & Cleanup</span>
+      </div>
+      <p class="card-desc">
+        Scrolls through page, triggers lazy images, freezes dynamic headlines, and hides floating widgets.
+      </p>
+
+      <button id="prepareBtn" class="btn btn-primary btn-block">
+        <span class="btn-icon">⚡</span>
+        <span class="btn-text">Prepare Page</span>
+      </button>
+
+      <div class="tool-actions-row">
+        <button id="pickElementBtn" class="btn btn-secondary btn-sm" disabled>
+          <span>🎯</span> Pick Element to Hide
+        </button>
+        <button id="restorePageBtn" class="btn btn-secondary btn-sm" disabled>
+          <span>🔄</span> Reset Page
+        </button>
+      </div>
+
+      <!-- Detected Elements Summary & Container -->
+      <div id="elementsContainer" class="elements-section hidden">
+        <div class="elements-header">
+          <span class="section-title">Detected Sticky & Fixed Elements</span>
+          <span id="elementsCountBadge" class="badge badge-neutral">0 found</span>
+        </div>
+        <div id="elementsList" class="elements-list">
+          <!-- Populated dynamically in Phase 3 -->
+        </div>
+      </div>
+    </section>
+
+    <!-- Step 3: Export Options & Presets -->
+    <section class="card">
+      <div class="card-header">
+        <span class="step-num">3</span>
+        <span class="card-label">Export Format & Preset</span>
+      </div>
+      
+      <div class="form-group">
+        <label for="exportPreset">Preset:</label>
+        <select id="exportPreset" class="form-select">
+          <option value="original" selected>Whole Page (Full Height Master)</option>
+          <option value="top-sharp">Top Part, sharp (800 × 2560 - WP Hover Card)</option>
+          <option value="fit-2560">Whole Page, Fit 2560px Height</option>
+          <option value="custom">Custom Dimensions</option>
+        </select>
+      </div>
+
+      <div class="format-quality-row">
+        <div class="form-group flex-1">
+          <label for="exportFormat">Format:</label>
+          <select id="exportFormat" class="form-select">
+            <option value="jpg" selected>JPG</option>
+            <option value="png">PNG</option>
+            <option value="webp">WebP</option>
+          </select>
+        </div>
+        <div id="qualityGroup" class="form-group flex-1">
+          <label for="qualitySlider">Quality: <span id="qualityVal">85%</span></label>
+          <input type="range" id="qualitySlider" min="50" max="100" value="85" class="slider">
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label for="filenameInput">Filename Pattern:</label>
+        <input type="text" id="filenameInput" class="form-input" value="fcm-web-{client}-top-800x2560.jpg">
+      </div>
+
+      <button id="captureBtn" class="btn btn-success btn-block" disabled>
+        <span class="btn-icon">📷</span>
+        <span class="btn-text">Capture Screenshot</span>
+      </button>
+    </section>
+
+    <!-- Preview & Download Section (Shown after capture) -->
+    <section id="previewSection" class="card preview-card hidden">
+      <div class="card-header">
+        <span class="card-label">Capture Ready</span>
+        <span id="outputMetaBadge" class="badge badge-success">800 × 2560 px</span>
+      </div>
+      <div class="preview-thumbnail-wrap">
+        <img id="previewImg" src="" alt="Screenshot Preview">
+      </div>
+      <button id="downloadBtn" class="btn btn-primary btn-block">
+        <span>💾</span> Download Image
+      </button>
+    </section>
+
+    <!-- Activity & Status Log Console -->
+    <section class="card log-card">
+      <div class="log-header">
+        <span class="log-title">Status Console</span>
+        <button id="clearLogBtn" class="link-btn">Clear</button>
+      </div>
+      <div id="logConsole" class="log-console">
+        <div class="log-line info">CleanShot Extension initialized. Ready.</div>
+      </div>
+    </section>
+  </div>
+
+  <script src="sidepanel.js"></script>
+</body>
+</html>
