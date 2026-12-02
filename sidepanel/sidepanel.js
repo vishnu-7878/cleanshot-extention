@@ -39,6 +39,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   let isPreparing = false;
   let isPrepared = false;
   let isPickerActive = false;
+  let preparation = null;
+  let captureJob = null;
+  let tabRefresh = 0;
+  let observedTab = null;
+  const preparedTabs = new Map();
   let detectedElements = [];
   let capturedBlob = null;
   let capturedDataUrl = null;
@@ -58,20 +63,21 @@ document.addEventListener("DOMContentLoaded", async () => {
     log("Console cleared.");
   });
 
-  // Save domain actions to chrome.storage.local
+  // Save export preferences without recording new website selectors.
   async function saveDomainSettings() {
     if (!activeDomain) return;
     try {
-      const storageKey = `cleanshot_rules_${activeDomain}`;
+      const domain = activeDomain;
+      const storageKey = `cleanshot_rules_${domain}`;
       const savedData = {
         width: currentWidth,
         preset: exportPreset.value,
         format: exportFormat.value,
-        quality: qualitySlider.value,
-        elements: detectedElements.map((e) => ({ selector: e.selector, action: e.currentAction }))
+        quality: qualitySlider.value
       };
-      await chrome.storage.local.set({ [storageKey]: savedData });
-      log(`Saved preferences for ${activeDomain} to memory.`);
+      const existing = await chrome.storage.local.get(storageKey);
+      await chrome.storage.local.set({ [storageKey]: { ...existing[storageKey], ...savedData } });
+      log(`Saved preferences for ${domain} to memory.`);
     } catch (e) {
       console.warn("Could not save domain settings:", e);
     }
@@ -80,9 +86,11 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Load domain actions from chrome.storage.local
   async function loadDomainSettings() {
     if (!activeDomain) return;
+    const tab = currentTab;
     try {
       const storageKey = `cleanshot_rules_${activeDomain}`;
       const res = await chrome.storage.local.get([storageKey]);
+      if (tab !== currentTab) return;
       if (res && res[storageKey]) {
         const saved = res[storageKey];
         if (saved.width) {
@@ -109,8 +117,14 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Query Active Tab
   async function refreshActiveTab() {
+    const refresh = ++tabRefresh;
     try {
       const [tab] = await chrome.tabs.query({ active: true, currentWindow: true });
+      if (refresh !== tabRefresh) return;
+      observedTab = tab || null;
+      if (currentTab?.id !== tab?.id || currentTab?.url !== tab?.url || tab?.status === "loading") {
+        clearCurrentTab();
+      }
       if (!tab || !tab.url) {
         activeDomainEl.textContent = "No active page found";
         tabStatusBadge.textContent = "Offline";
@@ -119,33 +133,91 @@ document.addEventListener("DOMContentLoaded", async () => {
         return;
       }
 
-      currentTab = tab;
       try {
         const urlObj = new URL(tab.url);
-        if (urlObj.protocol.startsWith("http")) {
+        if ((urlObj.protocol === "http:" || urlObj.protocol === "https:") &&
+            urlObj.hostname !== "chromewebstore.google.com" &&
+            !(urlObj.hostname === "chrome.google.com" && /^\/webstore(?:\/|$)/.test(urlObj.pathname))) {
+          if (tab.status === "loading") return;
+          const changedTab = !currentTab;
+          if (changedTab) currentTab = tab;
+          prepareBtn.disabled = isPreparing;
+          prepareBtn.removeAttribute("title");
           activeDomain = urlObj.hostname.replace(/^www\./, "");
           activeDomainEl.textContent = activeDomain;
           tabStatusBadge.textContent = "Ready";
           tabStatusBadge.className = "status-indicator status-online";
           updateFilenamePattern();
           await loadDomainSettings();
-          log(`Connected to target: ${activeDomain}`);
+          if (changedTab && currentTab === tab && !preparation) {
+            const savedPage = preparedTabs.get(tab.id);
+            if (savedPage?.target.url === tab.url) {
+              const verified = await sendToPreparedPage(savedPage.target, { action: "CHECK_PREPARED" }).catch(() => null);
+              if (currentTab === tab && !preparation && verified?.success) {
+                preparation = savedPage.target;
+                setPagePrepared();
+                renderElementsList(savedPage.elements);
+              }
+            }
+          }
+          if (refresh === tabRefresh) log(`Connected to target: ${activeDomain}`);
         } else {
-          activeDomain = urlObj.protocol;
           activeDomainEl.textContent = tab.url;
           tabStatusBadge.textContent = "Restricted URL";
           tabStatusBadge.className = "status-indicator";
           // Disable UI actions for internal pages
           prepareBtn.disabled = true;
           prepareBtn.title = "Prepare unavailable on internal pages";
-          log("Note: Browser internal pages (chrome://) cannot be captured.", "warn");
+          log("This page cannot be prepared or captured.", "warn");
         }
       } catch (e) {
         activeDomainEl.textContent = tab.title || "Web Page";
       }
     } catch (err) {
+      if (refresh !== tabRefresh) return;
+      clearCurrentTab();
       log("Error obtaining tab: " + err.message, "error");
     }
+  }
+
+  function resetPageControls() {
+    preparation = null;
+    isPreparing = false;
+    isPrepared = false;
+    prepareBtn.disabled = !currentTab;
+    prepareBtn.innerHTML = `<span>⚡</span><span>Prepare Page</span>`;
+    prepareBtn.classList.remove("btn-secondary");
+    prepareBtn.classList.add("btn-primary");
+    resetCaptureButton();
+    restorePageBtn.disabled = true;
+    pickElementBtn.disabled = true;
+    renderElementsList([]);
+    resetPickerButton();
+  }
+
+  function clearCurrentTab() {
+    if (isPickerActive && preparation?.documentId) {
+      sendToPreparedPage(preparation, { action: "CANCEL_PICKER" }).catch(() => {});
+    }
+    currentTab = null;
+    activeDomain = "";
+    resetPageControls();
+  }
+
+  function setPagePrepared() {
+    isPreparing = false;
+    isPrepared = true;
+    prepareBtn.disabled = false;
+    prepareBtn.innerHTML = `<span>⚡</span><span>Page Prepared ✓</span>`;
+    prepareBtn.classList.remove("btn-primary");
+    prepareBtn.classList.add("btn-secondary");
+    captureBtn.disabled = captureJob?.target === preparation;
+    restorePageBtn.disabled = false;
+    pickElementBtn.disabled = false;
+  }
+
+  function sendToPreparedPage(target, message) {
+    return chrome.tabs.sendMessage(target.tabId, { ...message, preparationId: target.id }, { documentId: target.documentId });
   }
 
   // Update suggested filename
@@ -210,6 +282,7 @@ document.addEventListener("DOMContentLoaded", async () => {
   // Render Elements List in UI
   function renderElementsList(elements) {
     detectedElements = elements || [];
+    const target = preparation;
     elementsList.innerHTML = "";
 
     if (detectedElements.length === 0) {
@@ -240,7 +313,9 @@ document.addEventListener("DOMContentLoaded", async () => {
       else if (item.type === "popup") icon = "🪟";
       else if (item.type === "sticky-content") icon = "📎";
 
-      label.innerHTML = `<span style="font-size:12px; margin-right:4px;">${icon}</span><span>${item.label}</span>`;
+      label.innerHTML = '<span style="font-size:12px; margin-right:4px;"></span><span></span>';
+      label.firstElementChild.textContent = icon;
+      label.lastElementChild.textContent = item.label;
       info.appendChild(label);
 
       if (item.textSnippet) {
@@ -305,34 +380,41 @@ document.addEventListener("DOMContentLoaded", async () => {
         select.appendChild(o);
       });
 
-      select.addEventListener("change", (e) => {
+      select.addEventListener("change", async (e) => {
+        if (!isPrepared || !target || preparation !== target) return;
         const newAction = e.target.value;
+        const previousAction = item.currentAction;
         item.currentAction = newAction;
-        if (currentTab && currentTab.id) {
-          chrome.tabs.sendMessage(currentTab.id, {
+        try {
+          const result = await sendToPreparedPage(target, {
             action: "UPDATE_ELEMENT_ACTION",
             elemId: item.id,
             newAction: newAction
-          }, () => {
-            if (chrome.runtime.lastError) {}
           });
+          if (!result?.success) throw new Error(result?.error || "Page unavailable");
+        } catch (error) {
+          if (preparation === target && item.currentAction === newAction) {
+            item.currentAction = previousAction;
+            select.value = previousAction;
+            log(`Could not update element: ${error.message}`, "error");
+          }
+          return;
         }
+        if (preparation !== target || item.currentAction !== newAction) return;
         saveDomainSettings();
-        log(`Updated [${item.label}] -> ${select.options[select.selectedIndex].text}`);
+        log(`Updated [${item.label}] -> ${select.selectedOptions[0].text}`);
       });
 
       let highlightTimer = null;
       let isLocateActive = false;
 
       function setHighlight(active) {
-        if (!currentTab || !currentTab.id) return;
-        chrome.tabs.sendMessage(currentTab.id, {
+        if (!isPrepared || !target || preparation !== target) return;
+        sendToPreparedPage(target, {
           action: "HIGHLIGHT_ELEMENT",
           elemId: item.id,
           highlight: active
-        }, () => {
-          if (chrome.runtime.lastError) {}
-        });
+        }).catch(() => {});
         if (active) {
           row.classList.add("highlighted");
           locateBtn.classList.add("locate-btn-active");
@@ -375,38 +457,43 @@ document.addEventListener("DOMContentLoaded", async () => {
   }
 
   // Progress listener
-  chrome.runtime.onMessage.addListener((message) => {
+  chrome.runtime.onMessage.addListener((message, sender) => {
+    if (!message || !preparation?.documentId || sender.id !== chrome.runtime.id ||
+        sender.tab?.id !== preparation.tabId || sender.frameId !== 0 ||
+        sender.documentId !== preparation.documentId || message.preparationId !== preparation.id) return;
     if (message.action === "PREPARE_PROGRESS") {
+      if (!isPreparing || typeof message.message !== "string") return;
+      if (message.status === "error") {
+        log(message.message, "error");
+        resetPageControls();
+        return;
+      }
       const type = message.status === "ready" ? "success" : "info";
       log(message.message, type);
 
-      if (message.elements) {
-        renderElementsList(message.elements);
+      if (Array.isArray(message.elements)) {
+        renderElementsList(message.elements.filter((item) =>
+          typeof item?.id === "string" && typeof item.label === "string" &&
+          typeof item.selector === "string" && typeof item.type === "string" &&
+          ["pin-top", "make-static", "hide", "leave"].includes(item.currentAction)));
       }
 
       if (message.status === "ready") {
-        isPreparing = false;
-        isPrepared = true;
-
-        prepareBtn.disabled = false;
-        prepareBtn.innerHTML = `<span>⚡</span><span>Page Prepared ✓</span>`;
-        prepareBtn.classList.remove("btn-primary");
-        prepareBtn.classList.add("btn-secondary");
-
-        captureBtn.disabled = false;
-        restorePageBtn.disabled = false;
-        pickElementBtn.disabled = false;
+        setPagePrepared();
+        preparedTabs.set(preparation.tabId, { target: preparation, elements: detectedElements });
       }
     }
 
-    if (message.action === "ELEMENT_PICKED_SUCCESS") {
+    if (message.action === "ELEMENT_PICKED_SUCCESS" && isPrepared && isPickerActive &&
+        typeof message.item?.id === "string" && typeof message.item.selector === "string" &&
+        message.item.type === "user-picked" && typeof message.item.label === "string") {
       log(`Element hidden: ${message.item.selector}`, "success");
       detectedElements.push(message.item);
       renderElementsList(detectedElements);
       resetPickerButton();
     }
 
-    if (message.action === "PICKER_CANCELLED") {
+    if (message.action === "PICKER_CANCELLED" && isPickerActive) {
       log("Element picker cancelled.", "info");
       resetPickerButton();
     }
@@ -420,108 +507,92 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Prepare Page Click
   prepareBtn?.addEventListener("click", async () => {
-    if (!currentTab || !currentTab.id) {
-      log("No active tab accessible.", "error");
-      return;
+    if (!currentTab || isPreparing || (captureJob && captureJob.target === preparation)) return;
+    const target = { tabId: currentTab.id, windowId: currentTab.windowId, url: currentTab.url, id: crypto.randomUUID() };
+    preparedTabs.delete(target.tabId);
+    if (isPickerActive && preparation?.documentId) {
+      sendToPreparedPage(preparation, { action: "CANCEL_PICKER" }).catch(() => {});
     }
-
-    if (currentTab.url.startsWith("chrome://") || currentTab.url.startsWith("chrome-extension://")) {
-      log("Cannot prepare browser internal pages. Please navigate to a real website.", "warn");
-      return;
-    }
-
+    resetPageControls();
+    preparation = target;
     try {
       isPreparing = true;
       prepareBtn.disabled = true;
       prepareBtn.innerHTML = `<span class="spinner">⏳</span><span>Preparing Page...</span>`;
       log(`Starting page preparation at ${currentWidth}px width...`, "info");
 
-      // Step 1: Inject the content script (safe to re-inject — script guards with __CLEANSHOT_PREPARED__)
-      try {
-        await chrome.scripting.executeScript({
-          target: { tabId: currentTab.id },
-          files: ["scripts/prepare.js"]
-        });
-      } catch (injectErr) {
-        log(`Script injection note: ${injectErr.message}`, "info");
-      }
-
-      // Step 2: Directly invoke the preparation function via executeScript
-      // This bypasses the unreliable sendMessage → content-script connection
-      const results = await chrome.scripting.executeScript({
-        target: { tabId: currentTab.id },
-        func: (width) => {
-          if (typeof window.__CLEANSHOT_triggerPrepare === "function") {
-            window.__CLEANSHOT_triggerPrepare(width);
-            return { triggered: true };
-          }
-          return { triggered: false };
-        },
-        args: [currentWidth]
+      const [injection] = await chrome.scripting.executeScript({
+        target: { tabId: target.tabId },
+        files: ["scripts/prepare.js"]
       });
+      if (preparation !== target) return;
+      if (!injection?.documentId) throw new Error("Could not identify the page document.");
+      target.documentId = injection.documentId;
 
-      if (!results || !results[0] || !results[0].result || !results[0].result.triggered) {
-        log("Could not trigger preparation — script may not have loaded. Please try again.", "error");
-        prepareBtn.disabled = false;
-        prepareBtn.innerHTML = `<span>⚡</span><span>Prepare Page</span>`;
-        isPreparing = false;
-      }
-      // If triggered = true, progress comes in via PREPARE_PROGRESS onMessage listener above
-
-    } catch (err) {
-      log(`Error starting page preparation: ${err.message}`, "error");
-      prepareBtn.disabled = false;
-      prepareBtn.innerHTML = `<span>⚡</span><span>Prepare Page</span>`;
-      isPreparing = false;
+      const [start] = await chrome.scripting.executeScript({
+        target: { tabId: target.tabId, documentIds: [target.documentId] },
+        func: (preparationId, expectedUrl) => {
+          if (location.href !== expectedUrl || typeof window.__CLEANSHOT_triggerPrepare !== "function") return false;
+          window.__CLEANSHOT_triggerPrepare(preparationId);
+          return true;
+        },
+        args: [target.id, target.url]
+      });
+      if (preparation === target && !start?.result) throw new Error("Could not trigger preparation. Please try again.");
+    } catch (error) {
+      if (preparation !== target) return;
+      log(`Error starting page preparation: ${error.message}`, "error");
+      resetPageControls();
     }
   });
 
   // Pick Element Button Click
   pickElementBtn?.addEventListener("click", async () => {
-    if (!currentTab || !currentTab.id) return;
-
-    if (isPickerActive) {
+    const target = preparation;
+    if (!target || !isPrepared) return;
+    const starting = !isPickerActive;
+    if (starting) {
+      isPickerActive = true;
+      pickElementBtn.classList.add("btn-active-picker");
+      pickElementBtn.innerHTML = `<span>🎯</span> Click Element on Page (Esc)`;
+      log("Pick Mode: Click any popup, banner, or icon on the page to hide it. Press Esc to cancel.", "warn");
+    } else {
       resetPickerButton();
-      chrome.tabs.sendMessage(currentTab.id, { action: "CANCEL_PICKER" }, () => {
-        if (chrome.runtime.lastError) {}
-      });
-      return;
     }
-
-    isPickerActive = true;
-    pickElementBtn.classList.add("btn-active-picker");
-    pickElementBtn.innerHTML = `<span>🎯</span> Click Element on Page (Esc)`;
-    log("Pick Mode: Click any popup, banner, or icon on the page to hide it. Press Esc to cancel.", "warn");
-
-    chrome.tabs.sendMessage(currentTab.id, { action: "START_PICKER" }, () => {
-      if (chrome.runtime.lastError) {}
-    });
+    try {
+      const response = await sendToPreparedPage(target, { action: starting ? "START_PICKER" : "CANCEL_PICKER" });
+      if (!response?.success) throw new Error("Page unavailable");
+    } catch (error) {
+      if (preparation !== target) return;
+      resetPickerButton();
+      log(`Element picker unavailable: ${error.message}`, "error");
+    }
   });
 
   // Reset / Restore Page Click
   restorePageBtn?.addEventListener("click", async () => {
-    if (!currentTab || !currentTab.id) return;
+    const target = preparation;
+    if (!target || !isPrepared || restorePageBtn.disabled || captureJob?.target === target) return;
+    restorePageBtn.disabled = true;
+    preparedTabs.delete(target.tabId);
     try {
-      chrome.tabs.sendMessage(currentTab.id, { action: "RESTORE_PAGE" }, (res) => {
-        if (chrome.runtime.lastError) {
+      const response = await sendToPreparedPage(target, { action: "RESTORE_PAGE" })
+        .catch(async () => {
+          if (preparation !== target) return;
           log("Reloading tab...", "warn");
-          chrome.tabs.reload(currentTab.id);
-        } else {
-          log("Page restored to original state.", "info");
-        }
-        prepareBtn.disabled = false;
-        prepareBtn.innerHTML = `<span>⚡</span><span>Prepare Page</span>`;
-        prepareBtn.classList.remove("btn-secondary");
-        prepareBtn.classList.add("btn-primary");
-        captureBtn.disabled = true;
-        restorePageBtn.disabled = true;
-        pickElementBtn.disabled = true;
-        isPrepared = false;
-        renderElementsList([]);
-        resetPickerButton();
-      });
-    } catch (e) {
-      chrome.tabs.reload(currentTab.id);
+          await chrome.scripting.executeScript({
+            target: { tabId: target.tabId, documentIds: [target.documentId] },
+            func: () => location.reload()
+          });
+          return { success: true, reloaded: true };
+        });
+      if (preparation !== target) return;
+      if (!response?.success) throw new Error("Page unavailable");
+      if (!response.reloaded) log("Page restored to original state.", "info");
+    } catch (error) {
+      if (preparation === target) log(`Could not restore page: ${error.message}`, "error");
+    } finally {
+      if (preparation === target) resetPageControls();
     }
   });
 
@@ -568,120 +639,122 @@ document.addEventListener("DOMContentLoaded", async () => {
 
   // Phase 4: Capture Screenshot Action
   captureBtn?.addEventListener("click", async () => {
-    if (!currentTab || !currentTab.id) {
-      log("No active tab accessible.", "error");
-      return;
-    }
-
+    const target = preparation;
+    if (!target || !isPrepared || restorePageBtn.disabled || captureJob?.target === target) return;
+    const job = { target, width: currentWidth };
+    captureJob = job;
     try {
       captureBtn.disabled = true;
       captureBtn.innerHTML = `<span class="spinner">⚡</span><span>Capturing Page via CDP...</span>`;
-      log(`Connecting Chrome Debugger to ${activeDomain} at ${currentWidth}px...`, "info");
+      log(`Connecting Chrome Debugger to ${activeDomain} at ${job.width}px...`, "info");
 
-      // Ensure anti-sticky and layout rules are active on the tab before capture
-      await chrome.scripting.executeScript({
-        target: { tabId: currentTab.id },
-        files: ["scripts/prepare.js"]
+      const prepared = await sendToPreparedPage(target, { action: "CHECK_PREPARED" });
+      if (preparation !== target) return;
+      if (!prepared?.success) {
+        log("Prepare the current page again before capturing.", "error");
+        preparedTabs.delete(target.tabId);
+        resetPageControls();
+        return;
+      }
+      const response = await chrome.runtime.sendMessage({
+        action: "EXECUTE_CDP_CAPTURE",
+        tabId: target.tabId,
+        windowId: target.windowId,
+        documentId: target.documentId,
+        url: target.url,
+        width: job.width
       });
+      if (preparation !== target) return;
+      if (!response?.success) throw new Error(response?.error || "No capture returned.");
+      if (response.width !== job.width || !Number.isSafeInteger(response.height) ||
+          response.height < 1 || !Array.isArray(response.chunks) || !response.chunks.length) {
+        throw new Error("Invalid screenshot dimensions or image data.");
+      }
+      log(`Raw capture received: ${response.width} × ${response.height} px across ${response.chunks.length} slice(s). Processing presets...`, "info");
+      // 2. Stitch chunks onto Master Canvas with 32,000px Browser GPU Safety Cap
+      const safeHeight = Math.min(response.height, 32000);
+      if (response.height > safeHeight) {
+        log(`Page is ${response.height}px tall. The browser canvas limit in this extension keeps only the first ${safeHeight}px for export.`, "warn");
+      }
+      const masterCanvas = document.createElement("canvas");
+      masterCanvas.width = response.width;
+      masterCanvas.height = safeHeight;
+      const masterCtx = masterCanvas.getContext("2d");
+      if (!masterCtx) throw new Error("Could not allocate the screenshot canvas.");
+      masterCtx.imageSmoothingEnabled = true;
+      masterCtx.imageSmoothingQuality = "high";
 
-      // 1. Send capture command to background worker
-      chrome.runtime.sendMessage(
-        {
-          action: "EXECUTE_CDP_CAPTURE",
-          tabId: currentTab.id,
-          width: currentWidth
-        },
-        async (response) => {
-          if (chrome.runtime.lastError) {
-            log(`CDP Capture Error: ${chrome.runtime.lastError.message}`, "error");
-            resetCaptureButton();
-            return;
+      let nextY = 0;
+      for (const chunk of response.chunks) {
+        if (!chunk || chunk.y !== nextY || !Number.isInteger(chunk.height) || chunk.height < 1 ||
+            typeof chunk.data !== "string" || !chunk.data) throw new Error("Invalid screenshot slice.");
+        nextY += chunk.height;
+        if (chunk.y < safeHeight) {
+          const chunkImg = await loadImage("data:image/png;base64," + chunk.data);
+          if (preparation !== target) return;
+          if (chunkImg.naturalWidth !== job.width || chunkImg.naturalHeight !== chunk.height) {
+            throw new Error("Screenshot slice dimensions did not match the capture.");
           }
-
-          if (!response || !response.success) {
-            log(`CDP Capture Failed: ${response ? response.error : "Unknown error"}`, "error");
-            resetCaptureButton();
-            return;
-          }
-
-          log(`Raw capture received: ${response.width} × ${response.height} px across ${response.chunks.length} slice(s). Processing presets...`, "info");
-
-          // 2. Stitch chunks onto Master Canvas with 32,000px Browser GPU Safety Cap
-          const safeHeight = Math.min(response.height, 32000);
-          const masterCanvas = document.createElement("canvas");
-          masterCanvas.width = response.width;
-          masterCanvas.height = safeHeight;
-          const masterCtx = masterCanvas.getContext("2d");
-          masterCtx.imageSmoothingEnabled = true;
-          masterCtx.imageSmoothingQuality = "high";
-
-          for (const chunk of response.chunks) {
-            if (chunk.y < safeHeight) {
-              const chunkImg = await loadImage("data:image/png;base64," + chunk.data);
-              masterCtx.drawImage(chunkImg, 0, Math.round(chunk.y));
-            }
-          }
-
-          // 3. Apply Export Preset (Spec §6)
-          const preset = exportPreset.value;
-          const format = exportFormat.value;
-          const mimeType = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
-          const quality = format === "png" ? undefined : parseInt(qualitySlider.value, 10) / 100;
-
-          let finalCanvas = null;
-          let outputLabel = "";
-
-          if (preset === "top-sharp") {
-            // Spec §6: Crop top width * (2560 * width / 800) px (about 4608px at 1440) and scale to 800 x 2560
-            const cropHeight = Math.min(masterCanvas.height, Math.round((currentWidth / 800) * 2560));
-            const cropCanvas = document.createElement("canvas");
-            cropCanvas.width = currentWidth;
-            cropCanvas.height = cropHeight;
-            const cropCtx = cropCanvas.getContext("2d");
-            cropCtx.drawImage(masterCanvas, 0, 0, currentWidth, cropHeight, 0, 0, currentWidth, cropHeight);
-
-            finalCanvas = scaleCanvas(cropCanvas, 800, 2560);
-            outputLabel = `800 × 2560 px (WP Card)`;
-          } else if (preset === "fit-2560") {
-            // Scale whole page to 2560px tall
-            const targetW = Math.round((currentWidth * 2560) / masterCanvas.height);
-            finalCanvas = scaleCanvas(masterCanvas, targetW, 2560);
-            outputLabel = `${targetW} × 2560 px (Fit)`;
-          } else {
-            // Original Full Size
-            finalCanvas = masterCanvas;
-            outputLabel = `${finalCanvas.width} × ${finalCanvas.height} px (Full)`;
-          }
-
-          // 4. Convert to Blob & Data URL for download & preview
-          finalCanvas.toBlob(
-            (blob) => {
-              capturedBlob = blob;
-              capturedDataUrl = URL.createObjectURL(blob);
-
-              const sizeKb = Math.round(blob.size / 1024);
-              outputMetaBadge.textContent = `${outputLabel} • ${sizeKb} KB`;
-
-              previewImg.src = capturedDataUrl;
-              previewSection.classList.remove("hidden");
-              previewSection.scrollIntoView({ behavior: "smooth" });
-
-              log(`Capture ready! Output: ${outputLabel} (${sizeKb} KB). Click Download.`, "success");
-              resetCaptureButton();
-            },
-            mimeType,
-            quality
-          );
+          masterCtx.drawImage(chunkImg, 0, Math.round(chunk.y));
         }
-      );
-    } catch (err) {
-      log(`Capture exception: ${err.message}`, "error");
-      resetCaptureButton();
+      }
+      if (nextY !== response.height) throw new Error("The screenshot is missing part of the page.");
+
+      // 3. Apply Export Preset (Spec §6)
+      const preset = exportPreset.value;
+      const format = exportFormat.value;
+      const mimeType = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
+      const quality = format === "png" ? undefined : parseInt(qualitySlider.value, 10) / 100;
+
+      let finalCanvas = null;
+      let outputLabel = "";
+
+      if (preset === "top-sharp") {
+        // Spec §6: Crop top width * (2560 * width / 800) px (about 4608px at 1440) and scale to 800 x 2560
+        const cropHeight = Math.min(masterCanvas.height, Math.round((job.width / 800) * 2560));
+        const cropCanvas = document.createElement("canvas");
+        cropCanvas.width = job.width;
+        cropCanvas.height = cropHeight;
+        const cropCtx = cropCanvas.getContext("2d");
+        cropCtx.drawImage(masterCanvas, 0, 0, job.width, cropHeight, 0, 0, job.width, cropHeight);
+
+        finalCanvas = scaleCanvas(cropCanvas, 800, 2560);
+        outputLabel = `800 × 2560 px (WP Card)`;
+      } else if (preset === "fit-2560") {
+        // Scale whole page to 2560px tall
+        const targetW = Math.round((job.width * 2560) / masterCanvas.height);
+        finalCanvas = scaleCanvas(masterCanvas, targetW, 2560);
+        outputLabel = `${targetW} × 2560 px (Fit)`;
+      } else {
+        // Original Full Size
+        finalCanvas = masterCanvas;
+        outputLabel = `${finalCanvas.width} × ${finalCanvas.height} px (Full)`;
+      }
+
+      const blob = await new Promise((resolve) => finalCanvas.toBlob(resolve, mimeType, quality));
+      if (preparation !== target) return;
+      if (!blob?.size || blob.type !== mimeType) throw new Error("Could not export the requested image format.");
+
+      const previewUrl = URL.createObjectURL(blob);
+      if (capturedDataUrl) URL.revokeObjectURL(capturedDataUrl);
+      capturedBlob = blob;
+      capturedDataUrl = previewUrl;
+      const sizeKb = Math.round(blob.size / 1024);
+      outputMetaBadge.textContent = `${outputLabel} • ${sizeKb} KB`;
+      previewImg.src = capturedDataUrl;
+      previewSection.classList.remove("hidden");
+      previewSection.scrollIntoView({ behavior: "smooth" });
+      log(`Capture ready! Output: ${outputLabel} (${sizeKb} KB). Click Download.`, "success");
+    } catch (error) {
+      if (preparation === target) log(`Capture failed: ${error.message}`, "error");
+    } finally {
+      if (captureJob === job) captureJob = null;
+      if (preparation === target) resetCaptureButton();
     }
   });
 
   function resetCaptureButton() {
-    captureBtn.disabled = false;
+    captureBtn.disabled = !isPrepared || Boolean(captureJob && captureJob.target === preparation);
     captureBtn.innerHTML = `<span class="btn-icon">📷</span><span class="btn-text">Capture Screenshot</span>`;
   }
 
@@ -709,15 +782,22 @@ document.addEventListener("DOMContentLoaded", async () => {
     );
   });
 
-  // Initial load
-  await refreshActiveTab();
-
-  chrome.tabs.onActivated.addListener(() => {
+  chrome.tabs.onActivated.addListener(({ tabId, windowId }) => {
+    if (observedTab && observedTab.windowId !== windowId) return;
+    if (currentTab && currentTab.id !== tabId) clearCurrentTab();
     refreshActiveTab();
   });
   chrome.tabs.onUpdated.addListener((tabId, changeInfo) => {
-    if (changeInfo.status === "complete" && currentTab && tabId === currentTab.id) {
-      refreshActiveTab();
-    }
+    if (changeInfo.status === "loading" || changeInfo.url) preparedTabs.delete(tabId);
+    if (tabId !== observedTab?.id) return;
+    if (tabId === currentTab?.id && (changeInfo.status === "loading" || changeInfo.url)) clearCurrentTab();
+    if (changeInfo.status === "complete" || changeInfo.url) refreshActiveTab();
   });
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    preparedTabs.delete(tabId);
+    if (observedTab?.id !== tabId) return;
+    clearCurrentTab();
+    refreshActiveTab();
+  });
+  await refreshActiveTab();
 });

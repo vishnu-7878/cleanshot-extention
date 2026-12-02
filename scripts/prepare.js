@@ -1,9 +1,7 @@
 // CleanShot Full Page - Page Preparation & Layout Optimizer (Content Script)
 
 (function () {
-  if (window.__CLEANSHOT_PREPARED__) {
-    console.log("[CleanShot] Re-initializing engine on page.");
-  }
+  if (window.__CLEANSHOT_PREPARED__) return;
   window.__CLEANSHOT_PREPARED__ = true;
 
   const state = {
@@ -12,11 +10,29 @@
     injectedStyles: null,
     detectedElements: [],
     originalPageState: new WeakMap(),
+    preparationId: null,
+    preparing: false,
+    prepared: false,
+    pickedCount: 0,
     isPickerActive: false,
     hoveredPickerEl: null
   };
 
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+  function rememberPageChanges(el, properties, classes = [], attributes = []) {
+    const styles = properties.map((name) => [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)]);
+    const classStates = classes.map((name) => [name, el.classList.contains(name)]);
+    const attributeStates = attributes.map((name) => [name, el.getAttribute(name)]);
+    state.modifiedElements.push(() => {
+      styles.forEach(([name, value, priority]) => restoreInlineProperty(el, name, value, priority));
+      classStates.forEach(([name, present]) => el.classList.toggle(name, present));
+      attributeStates.forEach(([name, value]) => {
+        if (value === null) el.removeAttribute(name);
+        else el.setAttribute(name, value);
+      });
+    });
+  }
 
   function dispatchWheelEvent(deltaY) {
     const wheelEvt = new WheelEvent("wheel", {
@@ -138,6 +154,7 @@
 
     // B. Remove all Elementor sticky spacer divs to eliminate huge blank white holes
     document.querySelectorAll(".elementor-sticky__spacer").forEach((spacer) => {
+      rememberPageChanges(spacer, ["display", "height", "min-height", "margin", "padding"]);
       spacer.style.setProperty("display", "none", "important");
       spacer.style.setProperty("height", "0px", "important");
       spacer.style.setProperty("min-height", "0px", "important");
@@ -147,6 +164,8 @@
 
     // C. Force LiteSpeed lazy images to load
     document.querySelectorAll("[data-src], [data-lazy-src], [data-lazyloaded]").forEach((el) => {
+      if ((el.tagName === "IMG" && (el.dataset.src || el.dataset.lazySrc)) ||
+          (el.tagName === "IFRAME" && el.dataset.src)) rememberPageChanges(el, [], [], ["src"]);
       if (el.dataset.src && el.tagName === "IMG") el.src = el.dataset.src;
       if (el.dataset.lazySrc && el.tagName === "IMG") el.src = el.dataset.lazySrc;
       if (el.dataset.src && el.tagName === "IFRAME") el.src = el.dataset.src;
@@ -185,9 +204,11 @@
 
       if (!targetWord) targetWord = "Freedom";
 
+      rememberPageChanges(widget, ["overflow"]);
       widget.style.setProperty("overflow", "visible", "important");
       const headlineEl = widget.querySelector(".elementor-headline");
       if (headlineEl) {
+        rememberPageChanges(headlineEl, ["overflow", "width"]);
         headlineEl.style.setProperty("overflow", "visible", "important");
         headlineEl.style.setProperty("width", "auto", "important");
       }
@@ -205,7 +226,9 @@
           }
         }
 
-        state.modifiedElements.push({ el: wrapper, originalHtml: wrapper.innerHTML, originalClass: wrapper.className });
+        const originalChildren = Array.from(wrapper.childNodes);
+        state.modifiedElements.push(() => wrapper.replaceChildren(...originalChildren));
+        rememberPageChanges(wrapper, ["display", "width", "max-width", "min-width", "overflow", "white-space", "padding-right"], [], ["class"]);
 
         wrapper.className = "elementor-headline-dynamic-wrapper cleanshot-frozen-headline";
         wrapper.style.setProperty("display", "inline-block", "important");
@@ -216,14 +239,20 @@
         wrapper.style.setProperty("white-space", "nowrap", "important");
         wrapper.style.setProperty("padding-right", "10px", "important");
 
-        wrapper.innerHTML = `<span class="cleanshot-solid-word" style="display: inline-block !important; width: auto !important; max-width: none !important; min-width: auto !important; overflow: visible !important; color: ${textColor} !important; -webkit-text-fill-color: ${textColor} !important; opacity: 1 !important; visibility: visible !important; transform: none !important; animation: none !important; font-weight: inherit !important; line-height: inherit !important; padding-right: 10px !important; text-shadow: inherit !important;">${targetWord}</span>`;
+        const word = document.createElement("span");
+        word.className = "cleanshot-solid-word";
+        word.style.cssText = "display: inline-block !important; width: auto !important; max-width: none !important; min-width: auto !important; overflow: visible !important; opacity: 1 !important; visibility: visible !important; transform: none !important; animation: none !important; font-weight: inherit !important; line-height: inherit !important; padding-right: 10px !important; text-shadow: inherit !important;";
+        word.style.setProperty("color", textColor, "important");
+        word.style.setProperty("-webkit-text-fill-color", textColor, "important");
+        word.textContent = targetWord;
+        wrapper.replaceChildren(word);
       });
     });
 
     // Typed.js cursors
     document.querySelectorAll(".typed-cursor").forEach((c) => {
+      rememberPageChanges(c, ["display"]);
       c.style.display = "none";
-      state.modifiedElements.push({ el: c, prop: "display", val: "" });
     });
 
     // E. Injected CSS for layout stability
@@ -382,42 +411,42 @@
     // Force reveal on scroll elements
     const elementorInvisible = document.querySelectorAll(".elementor-invisible");
     elementorInvisible.forEach((el) => {
+      rememberPageChanges(el, [], ["elementor-invisible", "cleanshot-forced-visible"]);
       el.classList.remove("elementor-invisible");
       el.classList.add("cleanshot-forced-visible");
-      state.modifiedElements.push({ el, removedClass: "elementor-invisible" });
     });
 
     const aosElements = document.querySelectorAll("[data-aos]");
     aosElements.forEach((el) => {
+      rememberPageChanges(el, ["opacity", "transform"], ["aos-animate", "cleanshot-forced-visible"]);
       el.classList.add("aos-animate", "cleanshot-forced-visible");
       el.style.opacity = "1";
       el.style.transform = "none";
-      state.modifiedElements.push({ el, addedClass: "aos-animate" });
     });
 
     const wowElements = document.querySelectorAll(".wow");
     wowElements.forEach((el) => {
+      rememberPageChanges(el, ["visibility", "animation-name"], ["cleanshot-forced-visible"]);
       el.style.visibility = "visible";
       el.style.animationName = "none";
       el.classList.add("cleanshot-forced-visible");
-      state.modifiedElements.push({ el, prop: "visibility" });
     });
 
     const shopifyDawnTriggers = document.querySelectorAll(
       ".scroll-trigger, .scroll-trigger--offscreen, .animate--fade-in, .animate--slide-in"
     );
     shopifyDawnTriggers.forEach((el) => {
+      rememberPageChanges(el, [], ["scroll-trigger--offscreen", "cleanshot-forced-visible"]);
       el.classList.remove("scroll-trigger--offscreen");
       el.classList.add("cleanshot-forced-visible");
-      state.modifiedElements.push({ el, removedClass: "scroll-trigger--offscreen" });
     });
 
     const inlineHidden = document.querySelectorAll("[style*='opacity: 0'], [style*='opacity:0']");
     inlineHidden.forEach((el) => {
       if (!el.closest("header") && !el.closest("nav") && !el.closest("#web-header")) {
+        rememberPageChanges(el, ["opacity", "transform"]);
         el.style.opacity = "1";
         el.style.transform = "none";
-        state.modifiedElements.push({ el, prop: "opacity" });
       }
     });
 
@@ -427,7 +456,7 @@
     );
     videoIframes.forEach((iframe) => {
       const currentTransform = window.getComputedStyle(iframe).transform;
-      state.modifiedElements.push({ el: iframe, prop: "transform", val: iframe.style.transform });
+      rememberPageChanges(iframe, ["transform"]);
       if (currentTransform && currentTransform !== "none") {
         iframe.style.transform = `${currentTransform} scale(1.45)`;
       } else {
@@ -530,23 +559,6 @@
     restoreInlineProperty(el, "display", originalStyles.display, originalStyles.displayPriority);
     restoreInlineProperty(el, "visibility", originalStyles.visibility, originalStyles.visibilityPriority);
     restoreInlineProperty(el, "z-index", originalStyles.zIndex, originalStyles.zIndexPriority);
-  }
-
-  function cssPropertyName(prop) {
-    if (prop.startsWith("--")) return prop;
-    return prop.replace(/[A-Z]/g, (letter) => `-${letter.toLowerCase()}`);
-  }
-
-  function restoreModifiedProperty(item) {
-    const name = cssPropertyName(item.prop);
-    const original = state.originalPageState.get(item.el);
-    const originalProp = original && original.originalStyles.inlineStyles.find((prop) => prop.name === name);
-
-    if (originalProp) {
-      restoreInlineProperty(item.el, name, originalProp.value, originalProp.priority);
-    } else {
-      item.el.style[item.prop] = item.val || "";
-    }
   }
 
   function detectAndClassifyElements(onProgress, originalPageState, allElements) {
@@ -725,6 +737,7 @@
         }
 
         const elemId = `cleanshot-elem-${idCounter++}`;
+        rememberPageChanges(el, ["position", "top", "display", "visibility", "z-index"], [], ["data-cleanshot-id"]);
         el.setAttribute("data-cleanshot-id", elemId);
 
         const item = {
@@ -812,8 +825,10 @@
       e.stopPropagation();
 
       const target = state.hoveredPickerEl || e.target;
-      if (target) {
+      if (target instanceof Element) {
         target.classList.remove("cleanshot-picker-hover");
+        const snapshot = captureElementSnapshot(target);
+        rememberPageChanges(target, ["position", "top", "display", "visibility", "z-index"]);
         target.style.setProperty("display", "none", "important");
 
         const tag = target.tagName.toLowerCase();
@@ -825,15 +840,19 @@
         }
 
         const pickedItem = {
-          id: `cleanshot-picked-${Date.now()}`,
+          id: `cleanshot-picked-${++state.pickedCount}`,
           selector: sel,
           label: "User Picked Element",
           type: "user-picked",
           currentAction: "hide"
         };
+        state.detectedElements.push({
+          ...pickedItem, el: target, originalStyles: snapshot.originalStyles
+        });
 
         chrome.runtime.sendMessage({
           action: "ELEMENT_PICKED_SUCCESS",
+          preparationId: state.preparationId,
           item: pickedItem
         }, () => {
           if (chrome.runtime.lastError) {}
@@ -846,7 +865,7 @@
     const onKeyDown = (e) => {
       if (e.key === "Escape") {
         stopPickerMode();
-        chrome.runtime.sendMessage({ action: "PICKER_CANCELLED" }, () => {
+        chrome.runtime.sendMessage({ action: "PICKER_CANCELLED", preparationId: state.preparationId }, () => {
           if (chrome.runtime.lastError) {}
         });
       }
@@ -874,31 +893,18 @@
 
   // 5. Restore Page
   function restorePage() {
+    stopPickerMode();
+    clearSpotlight();
     if (state.injectedStyles) {
       state.injectedStyles.remove();
       state.injectedStyles = null;
     }
 
-    const badge = document.getElementById("cleanshot-spotlight-badge");
-    if (badge) badge.remove();
-
-    const detectedItems = state.detectedElements.slice();
     state.detectedElements = [];
-
-    state.modifiedElements.forEach((item) => {
-      if (item.originalHtml !== undefined) item.el.innerHTML = item.originalHtml;
-      if (item.originalClass !== undefined) item.el.className = item.originalClass;
-      if (item.removedClass) item.el.classList.add(item.removedClass);
-      if (item.addedClass) item.el.classList.remove(item.addedClass);
-      if (item.prop) restoreModifiedProperty(item);
-      item.el.classList.remove("cleanshot-forced-visible", "cleanshot-highlight-active", "cleanshot-picker-hover");
-    });
+    state.prepared = false;
+    state.modifiedElements.reverse().forEach((restore) => restore());
     state.modifiedElements = [];
-
-    detectedItems.forEach((item) => {
-      applyElementAction(item, "leave");
-      item.el.removeAttribute("data-cleanshot-id");
-    });
+    state.originalPageState = new WeakMap();
 
     window.scrollTo({
       left: state.scrollPosition.x,
@@ -909,16 +915,32 @@
     return { success: true };
   }
 
+  function clearSpotlight() {
+    clearTimeout(state._badgeTimer);
+    state._badgeTimer = null;
+    state.restoreSpotlight?.();
+    state.restoreSpotlight = null;
+    state.spotlightItem = null;
+  }
+
   // Global trigger callable directly via chrome.scripting.executeScript
   // This avoids the unreliable chrome.tabs.sendMessage → content-script path
-  window.__CLEANSHOT_triggerPrepare = async function (width) {
+  window.__CLEANSHOT_triggerPrepare = async function (preparationId) {
+    if (typeof preparationId !== "string") return;
     const reportProgress = (payload) => {
-      chrome.runtime.sendMessage({ action: "PREPARE_PROGRESS", ...payload }, () => {
+      chrome.runtime.sendMessage({ action: "PREPARE_PROGRESS", preparationId, ...payload }, () => {
         if (chrome.runtime.lastError) {}
       });
     };
+    if (state.preparing) {
+      reportProgress({ status: "error", message: "This page is already being prepared. Please try again shortly." });
+      return;
+    }
+    state.preparing = true;
+    state.preparationId = preparationId;
     try {
       if (state.injectedStyles || state.modifiedElements.length || state.detectedElements.length) restorePage();
+      state.scrollPosition = { x: window.scrollX, y: window.scrollY };
       await runLazyLoadPass(reportProgress);
       const pageElements = Array.from(document.querySelectorAll("body *"));
       const originalPageState = captureOriginalPageState(pageElements, new WeakMap());
@@ -931,6 +953,7 @@
         viewportWidth: window.innerWidth,
         viewportHeight: window.innerHeight
       };
+      state.prepared = true;
       reportProgress({
         status: "ready",
         message: `Page preparation complete! Height: ${dimensions.scrollHeight}px.`,
@@ -939,55 +962,32 @@
       });
     } catch (err) {
       console.error("[CleanShot] Prepare error:", err);
+      try {
+        restorePage();
+      } catch (restoreError) {
+        console.error("[CleanShot] Could not restore failed preparation:", restoreError);
+      }
       reportProgress({ status: "error", message: `Preparation failed: ${err.message}` });
+    } finally {
+      state.preparing = false;
     }
   };
 
   // Message Listener (kept for other actions: HIGHLIGHT, PICKER, RESTORE, UPDATE_ELEMENT_ACTION)
   chrome.runtime.onMessage.addListener((request, sender, sendResponse) => {
-    if (request.action === "START_PREPARE_PAGE") {
-      (async () => {
-        try {
-          const reportProgress = (payload) => {
-            chrome.runtime.sendMessage({ action: "PREPARE_PROGRESS", ...payload }, () => {
-              if (chrome.runtime.lastError) {}
-            });
-          };
-
-          if (state.injectedStyles || state.modifiedElements.length || state.detectedElements.length) restorePage();
-          await runLazyLoadPass(reportProgress);
-          const pageElements = Array.from(document.querySelectorAll("body *"));
-          const originalPageState = captureOriginalPageState(pageElements, new WeakMap());
-          state.originalPageState = originalPageState;
-          runCleanUpPipeline(reportProgress);
-          const elementsSummary = detectAndClassifyElements(reportProgress, originalPageState, pageElements);
-
-          const dimensions = {
-            scrollWidth: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth),
-            scrollHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight),
-            viewportWidth: window.innerWidth,
-            viewportHeight: window.innerHeight
-          };
-
-          reportProgress({
-            status: "ready",
-            message: `Page preparation complete! Height: ${dimensions.scrollHeight}px.`,
-            dimensions: dimensions,
-            elements: elementsSummary
-          });
-
-          sendResponse({ success: true, dimensions, elements: elementsSummary });
-        } catch (err) {
-          console.error("[CleanShot] Prepare error:", err);
-          sendResponse({ success: false, error: err.message });
-        }
-      })();
-      return true;
+    if (!request || sender.id !== chrome.runtime.id || sender.tab) return;
+    const fromPanel = sender.url === chrome.runtime.getURL("sidepanel/sidepanel.html");
+    if (request.action === "CHECK_PREPARED" && fromPanel) {
+      sendResponse({ success: state.prepared && request.preparationId === state.preparationId });
+      return;
     }
+    if (!fromPanel || !state.prepared || request.preparationId !== state.preparationId) return;
 
     if (request.action === "UPDATE_ELEMENT_ACTION") {
+      if (typeof request.elemId !== "string" || !["pin-top", "make-static", "hide", "leave"].includes(request.newAction)) return;
       const item = state.detectedElements.find((e) => e.id === request.elemId);
       if (item) {
+        if (state.spotlightItem === item) clearSpotlight();
         applyElementAction(item, request.newAction);
         sendResponse({ success: true });
       } else {
@@ -997,11 +997,12 @@
     }
 
     if (request.action === "HIGHLIGHT_ELEMENT") {
+      if (typeof request.elemId !== "string" || typeof request.highlight !== "boolean") return;
       const item = state.detectedElements.find((e) => e.id === request.elemId);
-      let badge = document.getElementById("cleanshot-spotlight-badge");
 
       if (item && item.el) {
         if (request.highlight) {
+          clearSpotlight();
           // Find actual visible button or icon if floating widget
           let targetEl = item.el;
           if (item.type === "floating-button") {
@@ -1009,9 +1010,14 @@
             if (innerBtn) targetEl = innerBtn;
           }
 
+          const highlighted = [...new Set([item.el, targetEl])];
+          const previousStyles = highlighted.map((el) => ({
+            el, hadClass: el.classList.contains("cleanshot-highlight-active"),
+            properties: ["display", "opacity", "visibility"].map((name) =>
+              [name, el.style.getPropertyValue(name), el.style.getPropertyPriority(name)])
+          }));
           // If currently hidden, temporarily unhide it so it can be seen
           if (item.currentAction === "hide" || item.el.style.display === "none") {
-            item._tempVisibleForHighlight = true;
             item.el.style.setProperty("display", item.originalStyles.display || "block", "important");
             item.el.style.setProperty("opacity", "0.95", "important");
             item.el.style.setProperty("visibility", "visible", "important");
@@ -1040,12 +1046,17 @@
             targetEl.scrollIntoView({ behavior: "smooth", block: "center", inline: "center" });
           }
 
-          // Create or update spotlight badge
-          if (!badge) {
-            badge = document.createElement("div");
-            badge.id = "cleanshot-spotlight-badge";
-            document.body.appendChild(badge);
-          }
+          const badge = document.createElement("div");
+          badge.id = "cleanshot-spotlight-badge";
+          document.body.appendChild(badge);
+          state.spotlightItem = item;
+          state.restoreSpotlight = () => {
+            badge.remove();
+            previousStyles.forEach(({ el, hadClass, properties }) => {
+              el.classList.toggle("cleanshot-highlight-active", hadClass);
+              properties.forEach(([name, value, priority]) => restoreInlineProperty(el, name, value, priority));
+            });
+          };
 
           // Position badge using FIXED coordinates right above the target button
           const updatedRect = targetEl.getBoundingClientRect();
@@ -1067,36 +1078,20 @@
           badge.innerHTML = `
             <span style="font-size:16px;">🎯</span>
             <div style="display:flex; flex-direction:column; gap:2px;">
-              <div style="font-size:12px; font-weight:700; color:#fff;">${item.label}</div>
-              <div style="font-size:10px; color:#94a3b8; font-family:monospace;">${item.selector} &bull; <span style="color:${actionBadgeColor}; font-weight:700;">${item.currentAction.toUpperCase()}</span></div>
+              <div style="font-size:12px; font-weight:700; color:#fff;"></div>
+              <div style="font-size:10px; color:#94a3b8; font-family:monospace;"><span style="font-weight:700;"></span></div>
             </div>
           `;
+          const badgeDetails = badge.lastElementChild;
+          badgeDetails.firstElementChild.textContent = item.label;
+          const badgeAction = badgeDetails.lastElementChild.firstElementChild;
+          badgeAction.before(document.createTextNode(`${item.selector} • `));
+          badgeAction.style.color = actionBadgeColor;
+          badgeAction.textContent = item.currentAction.toUpperCase();
 
-          // Auto-remove badge and restore state after 3.5s so badge can NEVER get stuck!
-          if (state._badgeTimer) clearTimeout(state._badgeTimer);
-          state._badgeTimer = setTimeout(() => {
-            const b = document.getElementById("cleanshot-spotlight-badge");
-            if (b) b.remove();
-            document.querySelectorAll(".cleanshot-highlight-active").forEach((e) => e.classList.remove("cleanshot-highlight-active"));
-            if (item._tempVisibleForHighlight) {
-              applyElementAction(item, item.currentAction);
-              item._tempVisibleForHighlight = false;
-            }
-            state._badgeTimer = null;
-          }, 3500);
-        } else {
-          if (state._badgeTimer) {
-            clearTimeout(state._badgeTimer);
-            state._badgeTimer = null;
-          }
-          const b = document.getElementById("cleanshot-spotlight-badge");
-          if (b) b.remove();
-          document.querySelectorAll(".cleanshot-highlight-active").forEach((e) => e.classList.remove("cleanshot-highlight-active"));
-
-          if (item._tempVisibleForHighlight) {
-            applyElementAction(item, item.currentAction);
-            item._tempVisibleForHighlight = false;
-          }
+          state._badgeTimer = setTimeout(clearSpotlight, 3500);
+        } else if (state.spotlightItem === item) {
+          clearSpotlight();
         }
         sendResponse({ success: true });
       }
