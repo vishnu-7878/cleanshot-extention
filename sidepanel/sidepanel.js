@@ -1,6 +1,41 @@
 // CleanShot Full Page - Side Panel Controller (Complete with Phase 3 & Phase 4 CDP Capture)
 
 document.addEventListener("DOMContentLoaded", async () => {
+  document.getElementById("extension-version").textContent = `v${chrome.runtime.getManifest().version}`;
+
+  const consentCard = document.getElementById("privacyConsent");
+  const agreePrivacy = document.getElementById("agreePrivacy");
+  const consentStatus = document.getElementById("privacyConsentStatus");
+  const appCards = document.querySelectorAll(".app-container > .card:not(#privacyConsent)");
+  appCards.forEach((card) => { card.inert = true; });
+
+  let consent;
+  try {
+    consent = await chrome.runtime.sendMessage({ action: "GET_PRIVACY_CONSENT" });
+  } catch {
+    // An unavailable consent check must leave page access locked.
+  }
+  if (consent?.agreed !== true) {
+    consentCard.classList.remove("hidden");
+    await new Promise((resolve) => {
+      agreePrivacy.addEventListener("click", async function saveConsent() {
+        agreePrivacy.disabled = true;
+        try {
+          const result = await chrome.runtime.sendMessage({ action: "AGREE_PRIVACY_CONSENT" });
+          if (result?.agreed !== true) throw new Error("Consent was not saved.");
+          agreePrivacy.removeEventListener("click", saveConsent);
+          resolve();
+        } catch {
+          consentStatus.textContent = "CleanShot could not save your agreement. Please try again.";
+          consentStatus.classList.remove("hidden");
+          agreePrivacy.disabled = false;
+        }
+      });
+    });
+    consentCard.classList.add("hidden");
+  }
+  appCards.forEach((card) => { card.inert = false; });
+
   // DOM Elements
   const activeDomainEl = document.getElementById("activeDomain");
   const tabStatusBadge = document.getElementById("tabStatusBadge");
@@ -662,23 +697,27 @@ document.addEventListener("DOMContentLoaded", async () => {
         windowId: target.windowId,
         documentId: target.documentId,
         url: target.url,
-        width: job.width
+        width: job.width,
+        allowTopCrop: exportPreset.value === "top-sharp"
       });
       if (preparation !== target) return;
       if (!response?.success) throw new Error(response?.error || "No capture returned.");
       if (response.width !== job.width || !Number.isSafeInteger(response.height) ||
-          response.height < 1 || !Array.isArray(response.chunks) || !response.chunks.length) {
+          response.height < 1 || !Number.isSafeInteger(response.capturedHeight) ||
+          response.capturedHeight < 1 || response.capturedHeight > response.height ||
+          !Array.isArray(response.chunks) || !response.chunks.length) {
         throw new Error("Invalid screenshot dimensions or image data.");
       }
-      log(`Raw capture received: ${response.width} × ${response.height} px across ${response.chunks.length} slice(s). Processing presets...`, "info");
-      // 2. Stitch chunks onto Master Canvas with 32,000px Browser GPU Safety Cap
-      const safeHeight = Math.min(response.height, 32000);
-      if (response.height > safeHeight) {
-        log(`Page is ${response.height}px tall. The browser canvas limit in this extension keeps only the first ${safeHeight}px for export.`, "warn");
+      const preset = exportPreset.value;
+      const cropHeight = Math.min(response.height, Math.round((job.width / 800) * 2560));
+      const requiredHeight = preset === "top-sharp" ? cropHeight : response.height;
+      if (response.capturedHeight < requiredHeight) {
+        throw new Error("This capture does not cover the selected preset. Capture again with the desired preset.");
       }
+      log(`Raw capture received: ${response.width} × ${response.height} px across ${response.chunks.length} slice(s). Processing presets...`, "info");
       const masterCanvas = document.createElement("canvas");
       masterCanvas.width = response.width;
-      masterCanvas.height = safeHeight;
+      masterCanvas.height = response.capturedHeight;
       const masterCtx = masterCanvas.getContext("2d");
       if (!masterCtx) throw new Error("Could not allocate the screenshot canvas.");
       masterCtx.imageSmoothingEnabled = true;
@@ -689,19 +728,16 @@ document.addEventListener("DOMContentLoaded", async () => {
         if (!chunk || chunk.y !== nextY || !Number.isInteger(chunk.height) || chunk.height < 1 ||
             typeof chunk.data !== "string" || !chunk.data) throw new Error("Invalid screenshot slice.");
         nextY += chunk.height;
-        if (chunk.y < safeHeight) {
-          const chunkImg = await loadImage("data:image/png;base64," + chunk.data);
-          if (preparation !== target) return;
-          if (chunkImg.naturalWidth !== job.width || chunkImg.naturalHeight !== chunk.height) {
-            throw new Error("Screenshot slice dimensions did not match the capture.");
-          }
-          masterCtx.drawImage(chunkImg, 0, Math.round(chunk.y));
+        const chunkImg = await loadImage("data:image/png;base64," + chunk.data);
+        if (preparation !== target) return;
+        if (chunkImg.naturalWidth !== job.width || chunkImg.naturalHeight !== chunk.height) {
+          throw new Error("Screenshot slice dimensions did not match the capture.");
         }
+        masterCtx.drawImage(chunkImg, 0, Math.round(chunk.y));
       }
-      if (nextY !== response.height) throw new Error("The screenshot is missing part of the page.");
+      if (nextY !== response.capturedHeight) throw new Error("The screenshot is missing part of the page.");
 
       // 3. Apply Export Preset (Spec §6)
-      const preset = exportPreset.value;
       const format = exportFormat.value;
       const mimeType = format === "png" ? "image/png" : format === "webp" ? "image/webp" : "image/jpeg";
       const quality = format === "png" ? undefined : parseInt(qualitySlider.value, 10) / 100;
@@ -711,7 +747,6 @@ document.addEventListener("DOMContentLoaded", async () => {
 
       if (preset === "top-sharp") {
         // Spec §6: Crop top width * (2560 * width / 800) px (about 4608px at 1440) and scale to 800 x 2560
-        const cropHeight = Math.min(masterCanvas.height, Math.round((job.width / 800) * 2560));
         const cropCanvas = document.createElement("canvas");
         cropCanvas.width = job.width;
         cropCanvas.height = cropHeight;

@@ -17,8 +17,18 @@
           <p class="app-subtitle">Full Page Clean Capture</p>
         </div>
       </div>
-      <span class="badge badge-primary" id="extension-version">V...</span>
+      <span class="badge badge-primary" id="extension-version"></span>
     </header>
+
+    <section id="privacyConsent" class="card hidden" aria-labelledby="privacyConsentTitle">
+      <div class="card-header">
+        <h2 id="privacyConsentTitle" class="card-label">Privacy and page access</h2>
+      </div>
+      <p class="card-desc">CleanShot reads the active tab’s URL and uses its domain for local preferences. Prepare Page reads and temporarily adjusts page elements and may load existing images and embeds. Capture Screenshot processes the selected page’s contents, which may include private information, on your device.</p>
+      <p class="card-desc">CleanShot keeps preferences in this Chrome profile and saves screenshots when you choose Download Image. CleanShot does not send this data to its publisher or use it for tracking or advertising.</p>
+      <button id="agreePrivacy" type="button" class="btn btn-primary btn-block">Agree</button>
+      <p id="privacyConsentStatus" class="card-desc hidden" role="status"></p>
+    </section>
 
     <!-- Active Tab & Domain Info -->
     <section class="card site-card">

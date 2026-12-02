@@ -133,7 +133,13 @@
   }
 
   // 2. Clean-up & Reveal Animations (Eliminates Blank Gaps, Flickering, and Freezes Headlines)
-  function runCleanUpPipeline(onProgress) {
+  const floatingWidgetSelectors = [
+    "#prc-sticky-icons", '[id*="sticky-icon"]', '[class*="sticky-icon"]', '[class*="floating-icon"]',
+    ".joinchat", ".wa__popup_chat_box", ".whatsapp-chat-button", "#chaty-widget-0", '[class*="chaty-widget"]',
+    '[class*="tawk-min-container"]', "#tidio-chat", ".crisp-client", ".intercom-lightweight-app"
+  ];
+
+  function runCleanUpPipeline(onProgress, protectedNotices) {
     onProgress({ status: "cleanup_start", message: "Freezing animated headlines & neutralizing sticky gaps..." });
 
     // A. Disable Elementor's sticky scroll listener in JS to stop flickering
@@ -257,6 +263,12 @@
 
     // E. Injected CSS for layout stability
     if (!state.injectedStyles) {
+      const floatingWidgets = floatingWidgetSelectors.join(", ");
+      protectedNotices.forEach((element) => {
+        if (!element.matches(floatingWidgets)) return;
+        rememberPageChanges(element, [], [], ["data-cleanshot-keep-notice"]);
+        element.setAttribute("data-cleanshot-keep-notice", "");
+      });
       const styleEl = document.createElement("style");
       styleEl.id = "cleanshot-injected-styles";
       styleEl.textContent = `
@@ -307,19 +319,7 @@
         }
 
         /* 4. Automatically hide common floating contact bars and widget stacks */
-        #prc-sticky-icons,
-        [id*="sticky-icon"],
-        [class*="sticky-icon"],
-        [class*="floating-icon"],
-        .joinchat,
-        .wa__popup_chat_box,
-        .whatsapp-chat-button,
-        #chaty-widget-0,
-        [class*="chaty-widget"],
-        [class*="tawk-min-container"],
-        #tidio-chat,
-        .crisp-client,
-        .intercom-lightweight-app {
+        ${floatingWidgetSelectors.map((selector) => `${selector}:where(:not([data-cleanshot-keep-notice]))`).join(",\n        ")} {
           display: none !important;
         }
 
@@ -561,7 +561,35 @@
     restoreInlineProperty(el, "z-index", originalStyles.zIndex, originalStyles.zIndexPriority);
   }
 
-  function detectAndClassifyElements(onProgress, originalPageState, allElements) {
+  function findProtectedNotices(elements, originalPageState) {
+    const protectedNotices = new Set();
+    const noticeRoots = new Set();
+    const noticeIdentifier = /cookie|consent|disclaim|onetrust|didomi|trustarc|iubenda|osano|usercentrics|qc-cmp/i;
+    const noticeText = /\b(?:disclaimer|(?:we use|this (?:site|website) uses) (?:[\w-]+ ){0,3}cookies|(?:cookie|privacy|consent) (?:notice|banner|preferences|settings)|(?:accept|reject) (?:all )?cookies)\b/i;
+    for (const el of elements) {
+      const snapshot = originalPageState.get(el);
+      if (!snapshot || snapshot.display === "none" || snapshot.visibility === "hidden" ||
+          !snapshot.rect.width || !snapshot.rect.height || ["A", "BUTTON", "INPUT", "LABEL"].includes(el.tagName)) continue;
+      const identifier = `${el.id} ${el.className} ${el.getAttribute("aria-label") || ""}`;
+      const isOverlay = snapshot.position === "fixed" || snapshot.position === "sticky" ||
+        el.tagName === "DIALOG" || ["dialog", "alertdialog"].includes(el.getAttribute("role"));
+      if (!noticeIdentifier.test(identifier) &&
+          !(isOverlay && noticeText.test((el.innerText || "").replace(/\s+/g, " ").slice(0, 1000)))) continue;
+      noticeRoots.add(el);
+      for (let parent = el; parent && parent !== document.body; parent = parent.parentElement) {
+        protectedNotices.add(parent);
+      }
+    }
+    // The scan is in document order, so a protected root also protects its descendants.
+    for (const el of elements) {
+      if (!noticeRoots.has(el.parentElement)) continue;
+      noticeRoots.add(el);
+      protectedNotices.add(el);
+    }
+    return protectedNotices;
+  }
+
+  function detectAndClassifyElements(onProgress, originalPageState, allElements, protectedNotices) {
     onProgress({ status: "detect_start", message: "Detecting fixed, sticky & floating elements..." });
     state.detectedElements = [];
 
@@ -660,8 +688,13 @@
         let label = "Floating Widget";
         let type = "floating-button";
 
+        if (protectedNotices.has(el)) {
+          defaultAction = "leave";
+          label = "Cookie, Consent, or Disclaimer Notice";
+          type = "popup";
+        }
         // Classification Rule 1: Site Header / Nav Bar
-        if (
+        else if (
           (isFixed || isSticky) &&
           rect.top <= 15 &&
           rect.width > viewportWidth * 0.5 &&
@@ -945,8 +978,9 @@
       const pageElements = Array.from(document.querySelectorAll("body *"));
       const originalPageState = captureOriginalPageState(pageElements, new WeakMap());
       state.originalPageState = originalPageState;
-      runCleanUpPipeline(reportProgress);
-      const elementsSummary = detectAndClassifyElements(reportProgress, originalPageState, pageElements);
+      const protectedNotices = findProtectedNotices(pageElements, originalPageState);
+      runCleanUpPipeline(reportProgress, protectedNotices);
+      const elementsSummary = detectAndClassifyElements(reportProgress, originalPageState, pageElements, protectedNotices);
       const dimensions = {
         scrollWidth: Math.max(document.body.scrollWidth, document.documentElement.scrollWidth),
         scrollHeight: Math.max(document.body.scrollHeight, document.documentElement.scrollHeight),

@@ -8,8 +8,20 @@ chrome.runtime.onInstalled.addListener(() => {
   console.log("CleanShot Full Page Extension installed.");
 });
 
-chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
-  .catch((error) => console.error("Could not restrict local preferences:", error));
+const trustedStorage = chrome.storage.local.setAccessLevel({ accessLevel: "TRUSTED_CONTEXTS" })
+  .then(() => true)
+  .catch((error) => {
+    console.error("Could not restrict local preferences:", error);
+    return false;
+  });
+// Change this key when a data-practice change requires renewed consent.
+const privacyConsentKey = "cleanshot_privacy_consent_v1";
+
+async function readPrivacyConsent() {
+  if (!await trustedStorage) throw new Error("Secure local storage is unavailable.");
+  const stored = await chrome.storage.local.get(privacyConsentKey);
+  return stored[privacyConsentKey] === true;
+}
 
 function sendDebuggerCommand(target, method, params = {}) {
   return new Promise((resolve, reject) => {
@@ -42,6 +54,7 @@ async function verifyCaptureTarget({ tabId, windowId, documentId, url }) {
 }
 
 async function capturePageViaCDP(request) {
+  if (!await readPrivacyConsent()) throw new Error("Agree to the privacy disclosure before capturing.");
   const { tabId, width } = request;
   const target = { tabId };
   if (capturingTabs.has(tabId)) throw new Error("A capture is already in progress for this tab.");
@@ -97,15 +110,20 @@ async function capturePageViaCDP(request) {
     const fullHeight = Math.max(domHeight, metricHeight);
     const fullWidth = width;
     if (!Number.isSafeInteger(fullHeight) || fullHeight < 1) throw new Error("The page has no valid capture height.");
+    const maxCaptureHeight = 32000;
+    if (fullHeight > maxCaptureHeight && !request.allowTopCrop) {
+      throw new Error(`This page is ${fullHeight}px tall. A complete screenshot exceeds the ${maxCaptureHeight}px limit. Choose Top Part to capture just the top of the page.`);
+    }
+    const capturedHeight = Math.min(fullHeight, maxCaptureHeight);
 
     // 5. Slice-and-Scroll Capture to capture every single section down to the footer
     const sliceHeight = 1000;
     const chunks = [];
     let currentY = 0;
 
-    while (currentY < fullHeight) {
+    while (currentY < capturedHeight) {
       await verifyLoader();
-      const sliceH = Math.min(sliceHeight, fullHeight - currentY);
+      const sliceH = Math.min(sliceHeight, capturedHeight - currentY);
 
       // Scroll window to this slice so YouTube, iframes, and lazy sections are in viewport
       await sendDebuggerCommand(target, "Runtime.evaluate", {
@@ -145,6 +163,7 @@ async function capturePageViaCDP(request) {
       success: true,
       width: fullWidth,
       height: fullHeight,
+      capturedHeight,
       chunks: chunks
     };
   } finally {
@@ -159,6 +178,17 @@ async function capturePageViaCDP(request) {
 chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
   if (!message || sender.id !== chrome.runtime.id || sender.tab ||
       sender.url !== chrome.runtime.getURL("sidepanel/sidepanel.html")) return;
+  if (message.action === "GET_PRIVACY_CONSENT" || message.action === "AGREE_PRIVACY_CONSENT") {
+    const consent = message.action === "GET_PRIVACY_CONSENT"
+      ? readPrivacyConsent()
+      : trustedStorage.then(async (available) => {
+        if (!available) throw new Error("Secure local storage is unavailable.");
+        await chrome.storage.local.set({ [privacyConsentKey]: true });
+        return true;
+      });
+    consent.then((agreed) => sendResponse({ agreed })).catch(() => sendResponse({ agreed: false }));
+    return true;
+  }
   if (message.action === "PING") {
     sendResponse({ status: "OK", timestamp: Date.now() });
     return true;
@@ -169,6 +199,7 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
         !Number.isInteger(message.windowId) || message.windowId < 0 ||
         typeof message.documentId !== "string" || !message.documentId ||
         typeof message.url !== "string" || !/^https?:\/\//i.test(message.url) ||
+        typeof message.allowTopCrop !== "boolean" ||
         !Number.isInteger(message.width) || message.width < 320 || message.width > 3840) {
       sendResponse({ success: false, error: "Invalid capture target or width." });
       return;
