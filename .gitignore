@@ -1,0 +1,5 @@
+# Testing ignore rules
+*.log
+*.tmp
+*.zip
+gitignore-test-folder/git status --short
